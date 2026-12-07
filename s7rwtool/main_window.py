@@ -1,0 +1,550 @@
+"""The single application window."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QStyledItemDelegate,
+    QTableView,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+from .address import FORMAT_CHOICES, AddressError, encode
+from .model import COL_ADDR, COL_FMT, COL_NAME, COL_VALUE, COL_WRITE, WatchModel
+from .plc import ConnectionLost, PlcClient
+from .worker import Poller, run_in_background
+
+ABOUT_TEXT = f"""<h3>S7 R/W Tool {__version__}</h3>
+<p>Minimal watch table for Siemens S7 PLCs over PUT/GET (snap7), using absolute addresses.</p>
+<p><b>Address examples</b><br>
+<code>DB1.DBX0.0 &nbsp; DB1.DBB2 &nbsp; DB1.DBW4 &nbsp; DB1.DBD8</code><br>
+<code>M10.3 &nbsp; MB10 &nbsp; MW10 &nbsp; MD10</code><br>
+<code>I0.0/E0.0 &nbsp; IW0/EW0 &nbsp; Q0.0/A0.0 &nbsp; QW0/AW0</code><br>
+STRING: byte address + format <code>STRING[n]</code>, e.g. <code>DB1.DBB10</code>.</p>
+<p><b>Write value syntax</b><br>
+BOOL: TRUE/FALSE/1/0 · integers: <code>123</code>, <code>16#FF</code>, <code>2#1010</code> ·
+REAL: <code>1.5</code> · CHAR: <code>A</code> · STRING: <code>text</code></p>
+<p><b>PLC prerequisites</b><br>
+S7-1200/1500: enable <i>Permit access with PUT/GET communication</i> in the CPU
+protection settings and use <b>non-optimized</b> DBs (optimized DBs have no absolute addresses).
+Typical rack/slot: S7-1200/1500 → 0/1 (or 0/0), S7-300 → 0/2, S7-400 → see hardware config.</p>
+<p style="color:#c33"><b>Warning:</b> writing to a running PLC changes the process.
+Make sure it is safe before pressing Write.</p>
+"""
+
+
+class FormatDelegate(QStyledItemDelegate):
+    """Editable combo box for the Display format column."""
+
+    def createEditor(self, parent, option, index):
+        cb = QComboBox(parent)
+        cb.setEditable(True)
+        cb.addItems(FORMAT_CHOICES)
+        return cb
+
+    def setEditorData(self, editor, index):
+        editor.setCurrentText(index.data(Qt.EditRole) or "")
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentText(), Qt.EditRole)
+
+
+class WatchTable(QTableView):
+    """Table with Delete-to-clear and Excel-friendly copy/paste."""
+
+    EDITABLE = (COL_NAME, COL_ADDR, COL_FMT, COL_WRITE)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Copy):
+            self._copy()
+        elif event.matches(QKeySequence.Paste):
+            self._paste()
+        elif event.key() == Qt.Key_Delete and self.state() != QAbstractItemView.EditingState:
+            for idx in self.selectedIndexes():
+                if idx.column() in self.EDITABLE:
+                    self.model().setData(idx, "", Qt.EditRole)
+        else:
+            super().keyPressEvent(event)
+
+    def _copy(self):
+        idxs = sorted(self.selectedIndexes(), key=lambda i: (i.row(), i.column()))
+        if not idxs:
+            return
+        rows: dict[int, dict[int, str]] = {}
+        for i in idxs:
+            rows.setdefault(i.row(), {})[i.column()] = str(i.data(Qt.DisplayRole) or "")
+        cols = sorted({i.column() for i in idxs})
+        text = "\n".join("\t".join(r.get(c, "") for c in cols) for r in rows.values())
+        QApplication.clipboard().setText(text)
+
+    def _paste(self):
+        text = QApplication.clipboard().text()
+        cur = self.currentIndex()
+        if not text or not cur.isValid():
+            return
+        model = self.model()
+        lines = text.rstrip("\r\n").splitlines()
+        for dr, line in enumerate(lines):
+            for dc, cell in enumerate(line.split("\t")):
+                row, col = cur.row() + dr, cur.column() + dc
+                if col >= model.columnCount() or col not in self.EDITABLE:
+                    continue
+                # Model grows its trailing blank row as we fill it.
+                if row < model.rowCount():
+                    model.setData(model.index(row, col), cell, Qt.EditRole)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("S7 R/W Tool")
+        self.resize(980, 640)
+
+        self.plc = PlcClient()
+        self.poller: Poller | None = None
+        self.connected = False
+        self.busy = False
+        self.current_file: Path | None = None
+
+        self.model = WatchModel(self)
+        self.model.tagsChanged.connect(self._push_items_to_poller)
+
+        self._build_ui()
+        self._restore_session()
+        self._update_state()
+
+    # ================================================================== UI
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 4)
+
+        # --- connection bar
+        conn = QHBoxLayout()
+        self.ip_edit = QLineEdit("192.168.0.1")
+        self.ip_edit.setPlaceholderText("PLC IP address")
+        self.ip_edit.setMaximumWidth(160)
+        self.rack_spin = QSpinBox(); self.rack_spin.setRange(0, 7)
+        self.slot_spin = QSpinBox(); self.slot_spin.setRange(0, 31); self.slot_spin.setValue(1)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setMinimumWidth(100)
+        self.connect_btn.clicked.connect(self._toggle_connect)
+        self.ip_edit.returnPressed.connect(self._toggle_connect)
+        self.led = QLabel("●")
+        self.status_lbl = QLabel("Disconnected")
+        conn.addWidget(QLabel("IP:")); conn.addWidget(self.ip_edit)
+        conn.addWidget(QLabel("Rack:")); conn.addWidget(self.rack_spin)
+        conn.addWidget(QLabel("Slot:")); conn.addWidget(self.slot_spin)
+        conn.addWidget(self.connect_btn)
+        conn.addSpacing(8); conn.addWidget(self.led); conn.addWidget(self.status_lbl)
+        conn.addStretch(1)
+        about_btn = QToolButton(); about_btn.setText("?")
+        about_btn.setToolTip("Help / PLC prerequisites")
+        about_btn.clicked.connect(lambda: QMessageBox.about(self, "About S7 R/W Tool", ABOUT_TEXT))
+        conn.addWidget(about_btn)
+        root.addLayout(conn)
+
+        # --- action bar
+        act = QHBoxLayout()
+        self.read_btn = QPushButton("Read once")
+        self.read_btn.setShortcut("F5")
+        self.read_btn.setToolTip("Read all rows once (F5)")
+        self.read_btn.clicked.connect(self._read_once)
+        self.cyclic_btn = QPushButton("Read cyclic")
+        self.cyclic_btn.setCheckable(True)
+        self.cyclic_btn.setToolTip("Monitor all rows continuously (F6)")
+        self.cyclic_btn.setShortcut("F6")
+        self.cyclic_btn.toggled.connect(self._toggle_cyclic)
+        self.rate_spin = QSpinBox()
+        self.rate_spin.setRange(50, 60000)
+        self.rate_spin.setSingleStep(100)
+        self.rate_spin.setValue(500)
+        self.rate_spin.setSuffix(" ms")
+        self.rate_spin.setToolTip("Poll rate for cyclic reading")
+        self.rate_spin.valueChanged.connect(lambda v: self.poller and self.poller.set_interval(v))
+        self.write_btn = QPushButton("Write")
+        self.write_btn.setShortcut("F9")
+        self.write_btn.setToolTip("Write every row that has a Modify value (F9)")
+        self.write_btn.clicked.connect(lambda: self._write(None))
+        act.addWidget(self.read_btn)
+        act.addWidget(self.cyclic_btn)
+        act.addWidget(QLabel("Poll rate:"))
+        act.addWidget(self.rate_spin)
+        act.addSpacing(16)
+        act.addWidget(self.write_btn)
+        act.addStretch(1)
+        for text, tip, slot in (
+            ("Insert row", "Insert an empty row above the selection", self._insert_row),
+            ("Delete rows", "Delete the selected rows", self._delete_rows),
+            ("Clear modify", "Clear all Modify values", lambda: self.model.clear_write_values()),
+            ("Open…", "Load a table (.json or .csv)", self._open),
+            ("Save…", "Save the table (.json or .csv)", self._save),
+        ):
+            b = QPushButton(text); b.setToolTip(tip); b.clicked.connect(slot)
+            act.addWidget(b)
+        root.addLayout(act)
+
+        # --- table
+        self.table = WatchTable()
+        self.table.setModel(self.model)
+        self.table.setItemDelegateForColumn(COL_FMT, FormatDelegate(self.table))
+        self.table.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.table.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed
+        )
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        hh.setStretchLastSection(True)
+        for col, w in ((COL_NAME, 220), (COL_ADDR, 140), (COL_FMT, 120), (COL_VALUE, 200)):
+            self.table.setColumnWidth(col, w)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        root.addWidget(self.table, 1)
+
+        self.setCentralWidget(central)
+        self.statusBar().showMessage("Ready")
+
+        save_act = QAction(self); save_act.setShortcut(QKeySequence.Save)
+        save_act.triggered.connect(self._save); self.addAction(save_act)
+        open_act = QAction(self); open_act.setShortcut(QKeySequence.Open)
+        open_act.triggered.connect(self._open); self.addAction(open_act)
+
+    def _context_menu(self, pos) -> None:
+        rows = self._selected_rows()
+        m = QMenu(self)
+        a = m.addAction("Write selected rows", lambda: self._write(rows))
+        a.setEnabled(self.connected and not self.busy and bool(rows))
+        a = m.addAction("Read once", self._read_once)
+        a.setEnabled(self.connected and not self.busy)
+        m.addSeparator()
+        m.addAction("Insert row", self._insert_row)
+        m.addAction("Delete rows", self._delete_rows).setEnabled(bool(rows))
+        m.addAction("Clear modify values of selection", lambda: self.model.clear_write_values(rows))
+        m.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _selected_rows(self) -> list[int]:
+        return sorted({i.row() for i in self.table.selectedIndexes()})
+
+    def _update_state(self) -> None:
+        online = self.connected and not self.busy
+        self.read_btn.setEnabled(online)
+        self.write_btn.setEnabled(online)
+        self.cyclic_btn.setEnabled(self.connected)
+        for w in (self.ip_edit, self.rack_spin, self.slot_spin):
+            w.setEnabled(not self.connected and not self.busy)
+        self.connect_btn.setEnabled(not (self.busy and not self.connected))
+        self.connect_btn.setText("Disconnect" if self.connected else "Connect")
+        color = "#2a2" if self.connected else ("#d90" if self.busy else "#888")
+        self.led.setStyleSheet(f"color: {color}; font-size: 16px;")
+
+    # ================================================================== connection
+
+    def _toggle_connect(self) -> None:
+        if self.connected:
+            self._disconnect("Disconnected")
+            return
+        if self.busy:
+            return
+        ip, rack, slot = self.ip_edit.text().strip(), self.rack_spin.value(), self.slot_spin.value()
+        if not ip:
+            self.statusBar().showMessage("Enter the PLC IP address")
+            return
+        self.busy = True
+        self.status_lbl.setText(f"Connecting to {ip} …")
+        self._update_state()
+
+        def done(info):
+            self.busy = False
+            self.connected = True
+            self.status_lbl.setText(f"Connected to {ip} (R{rack}/S{slot}) · CPU {info.cpu_state} · PDU {info.pdu}")
+            self.statusBar().showMessage("Connected", 3000)
+            self._update_state()
+
+        def fail(e):
+            self.busy = False
+            self.connected = False
+            self.status_lbl.setText("Disconnected")
+            self.statusBar().showMessage(f"Connection failed: {e}")
+            self._update_state()
+
+        run_in_background(lambda: self.plc.connect(ip, rack, slot), done, fail)
+
+    def _disconnect(self, message: str) -> None:
+        self._stop_poller()
+        self.cyclic_btn.blockSignals(True)
+        self.cyclic_btn.setChecked(False)
+        self.cyclic_btn.blockSignals(False)
+        self.plc.disconnect()
+        self.connected = False
+        self.busy = False
+        self.status_lbl.setText(message)
+        self._update_state()
+
+    def _connection_lost(self, msg: str) -> None:
+        self._disconnect("Connection lost")
+        self.statusBar().showMessage(f"Connection lost: {msg} — press Connect to retry")
+
+    # ================================================================== reading
+
+    def _read_once(self) -> None:
+        if not self.connected or self.busy:
+            return
+        items = self.model.readable_items()
+        if not items:
+            self.statusBar().showMessage("No valid addresses to read", 3000)
+            return
+        self.busy = True
+        self._update_state()
+
+        def done(res):
+            self.busy = False
+            self.model.apply_results(res)
+            n_err = sum(1 for _, e in res.values() if e)
+            self.statusBar().showMessage(
+                f"Read {len(res)} value(s)" + (f", {n_err} error(s)" if n_err else ""), 4000
+            )
+            self._update_state()
+
+        def fail(e):
+            self.busy = False
+            self._update_state()
+            if isinstance(e, ConnectionLost):
+                self._connection_lost(str(e))
+            else:
+                self.statusBar().showMessage(f"Read failed: {e}")
+
+        run_in_background(lambda: self.plc.read(items), done, fail)
+
+    def _toggle_cyclic(self, on: bool) -> None:
+        if on:
+            if not self.connected:
+                self.cyclic_btn.setChecked(False)
+                return
+            self.poller = Poller(self.plc, self.rate_spin.value(), self)
+            self.poller.set_items(self.model.readable_items())
+            self.poller.results.connect(self._on_poll_results)
+            self.poller.lost.connect(self._connection_lost)
+            self.poller.failed.connect(self._on_poll_failed)
+            self.poller.start()
+            self.cyclic_btn.setText("Stop cyclic")
+            self.statusBar().showMessage("Monitoring…")
+        else:
+            self._stop_poller()
+            self.statusBar().showMessage("Monitoring stopped", 3000)
+
+    def _stop_poller(self) -> None:
+        if self.poller is not None:
+            self.poller.stop()
+            self.poller.wait(5000)
+            self.poller.deleteLater()
+            self.poller = None
+        self.cyclic_btn.setText("Read cyclic")
+
+    def _push_items_to_poller(self) -> None:
+        if self.poller is not None:
+            self.poller.set_items(self.model.readable_items())
+
+    def _on_poll_results(self, res, ms: float) -> None:
+        self.model.apply_results(res)
+        n_err = sum(1 for _, e in res.values() if e)
+        self.statusBar().showMessage(
+            f"Monitoring · {len(res)} value(s) · cycle {ms:.0f} ms" + (f" · {n_err} error(s)" if n_err else "")
+        )
+
+    def _on_poll_failed(self, msg: str) -> None:
+        self.cyclic_btn.setChecked(False)
+        self.statusBar().showMessage(f"Monitoring stopped: {msg}")
+
+    # ================================================================== writing
+
+    def _write(self, rows: list[int] | None) -> None:
+        if not self.connected or self.busy:
+            return
+        candidates = [
+            r for i, r in enumerate(self.model.rows)
+            if (rows is None or i in rows) and r.write.strip()
+        ]
+        if not candidates:
+            self.statusBar().showMessage("Nothing to write — enter a Modify value first", 4000)
+            return
+
+        items, problems = [], {}
+        for r in candidates:
+            if r.tag is None:
+                problems[r.id] = r.parse_error or "No valid address"
+                continue
+            try:
+                items.append((r.id, r.tag, encode(r.tag, r.write)))
+            except AddressError as e:
+                problems[r.id] = f"Modify value: {e}"
+        if problems:
+            # All-or-nothing: do not send anything if any row is invalid.
+            self.statusBar().showMessage(f"Nothing written: {len(problems)} invalid row(s)")
+            self._report_rows("Nothing written", "Fix these rows first — no value was sent to the PLC:", problems)
+            return
+
+        self.busy = True
+        self._update_state()
+
+        def done(errors):
+            self.busy = False
+            self._update_state()
+            if errors:
+                self.statusBar().showMessage(
+                    f"Wrote {len(items) - len(errors)} of {len(items)} value(s), {len(errors)} failed"
+                )
+            else:
+                self.statusBar().showMessage(f"Wrote {len(items)} value(s)", 4000)
+            if self.poller is None:
+                self._read_once()
+            if errors:
+                self._report_rows("Write errors", "The PLC rejected these writes:", errors)
+
+        def fail(e):
+            self.busy = False
+            self._update_state()
+            if isinstance(e, ConnectionLost):
+                self._connection_lost(str(e))
+            else:
+                self.statusBar().showMessage(f"Write failed: {e}")
+
+        run_in_background(lambda: self.plc.write(items), done, fail)
+
+    def _report_rows(self, title: str, intro: str, problems: dict) -> None:
+        lines = []
+        for i, r in enumerate(self.model.rows, start=1):
+            if r.id in problems:
+                label = f"{r.address or '(no address)'}" + (f" ({r.name})" if r.name.strip() else "")
+                lines.append(f"Row {i}: {label} — {problems[r.id]}")
+        QMessageBox.warning(self, title, intro + "\n\n" + "\n".join(lines))
+
+    # ================================================================== rows
+
+    def _insert_row(self) -> None:
+        rows = self._selected_rows()
+        self.model.insert_row(rows[0] if rows else len(self.model.rows) - 1)
+
+    def _delete_rows(self) -> None:
+        rows = self._selected_rows()
+        if rows:
+            self.model.remove_rows(rows)
+
+    # ================================================================== files
+
+    def _session_dict(self) -> dict:
+        return {
+            "connection": {
+                "ip": self.ip_edit.text().strip(),
+                "rack": self.rack_spin.value(),
+                "slot": self.slot_spin.value(),
+                "poll_ms": self.rate_spin.value(),
+            },
+            "rows": self.model.to_list(),
+        }
+
+    def _apply_session(self, data: dict) -> None:
+        c = data.get("connection") or {}
+        if c.get("ip"):
+            self.ip_edit.setText(str(c["ip"]))
+        if "rack" in c:
+            self.rack_spin.setValue(int(c["rack"]))
+        if "slot" in c:
+            self.slot_spin.setValue(int(c["slot"]))
+        if "poll_ms" in c:
+            self.rate_spin.setValue(int(c["poll_ms"]))
+        self.model.load_list(data.get("rows") or [])
+
+    def _open(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open watch table", str(self.current_file or ""), "Watch tables (*.json *.csv);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            p = Path(path)
+            if p.suffix.lower() == ".csv":
+                with p.open(newline="", encoding="utf-8-sig") as f:
+                    sample = f.read(2048); f.seek(0)
+                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t") if sample else csv.excel
+                    rows = [
+                        {k.strip().lower(): (v or "") for k, v in row.items() if k}
+                        for row in csv.DictReader(f, dialect=dialect)
+                    ]
+                self.model.load_list(rows)
+            else:
+                self._apply_session(json.loads(p.read_text(encoding="utf-8")))
+            self.current_file = p
+            self.setWindowTitle(f"S7 R/W Tool — {p.name}")
+            self.statusBar().showMessage(f"Loaded {p}", 4000)
+        except Exception as e:
+            QMessageBox.warning(self, "Open failed", f"Could not load {path}:\n{e}")
+
+    def _save(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save watch table", str(self.current_file or "watchtable.json"),
+            "JSON (*.json);;CSV (*.csv)",
+        )
+        if not path:
+            return
+        try:
+            p = Path(path)
+            if p.suffix.lower() == ".csv":
+                buf = io.StringIO()
+                w = csv.DictWriter(buf, fieldnames=["name", "address", "format", "write"])
+                w.writeheader()
+                w.writerows(self.model.to_list())
+                p.write_text(buf.getvalue(), encoding="utf-8-sig")
+            else:
+                if not p.suffix:
+                    p = p.with_suffix(".json")
+                p.write_text(json.dumps(self._session_dict(), indent=2), encoding="utf-8")
+            self.current_file = p
+            self.setWindowTitle(f"S7 R/W Tool — {p.name}")
+            self.statusBar().showMessage(f"Saved {p}", 4000)
+        except Exception as e:
+            QMessageBox.warning(self, "Save failed", f"Could not save {path}:\n{e}")
+
+    def _restore_session(self) -> None:
+        s = QSettings()
+        raw = s.value("session")
+        if raw:
+            try:
+                self._apply_session(json.loads(raw))
+            except Exception:
+                pass
+        geo = s.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+
+    def closeEvent(self, event) -> None:
+        self._stop_poller()
+        self.plc.disconnect()
+        s = QSettings()
+        s.setValue("session", json.dumps(self._session_dict()))
+        s.setValue("geometry", self.saveGeometry())
+        super().closeEvent(event)

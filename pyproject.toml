@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "s7rwtool"
+version = "0.1.0"
+description = "Minimal absolute-address watch/modify table for Siemens S7 PLCs (snap7 PUT/GET)"
+requires-python = ">=3.10"
+dependencies = ["python-snap7>=2.0", "PySide6>=6.5"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pyinstaller"]
+
+[project.gui-scripts]
+s7rwtool = "s7rwtool.__main__:main"
+
+[tool.setuptools]
+packages = ["s7rwtool"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
