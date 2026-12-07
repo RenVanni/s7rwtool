@@ -41,6 +41,8 @@ _FORMATS: dict[str, tuple[str, int, str | None]] = {
     "DINT": ("D", 4, "i"),
     "UDINT": ("D", 4, "I"),
     "REAL": ("D", 4, "f"),
+    "TIME": ("D", 4, None),     # signed 32-bit milliseconds
+    "S5TIME": ("W", 2, None),   # 2-bit time base + 3-digit BCD
     # display-only variants, valid with any of B/W/D
     "HEX": ("BWD", 0, None),
     "BIN": ("BWD", 0, None),
@@ -50,7 +52,7 @@ _FORMATS: dict[str, tuple[str, int, str | None]] = {
 FORMAT_CHOICES = [
     "BOOL", "BYTE", "WORD", "DWORD", "HEX", "BIN",
     "SINT", "USINT", "INT", "UINT", "DINT", "UDINT",
-    "REAL", "CHAR", "STRING[20]",
+    "REAL", "TIME", "S5TIME", "CHAR", "STRING[20]",
 ]
 
 #: Default format for each width letter (mirrors TIA's defaults closely enough).
@@ -197,6 +199,10 @@ def decode(tag: Tag, buf: bytes | bytearray, offset: int = 0) -> str:
     if fmt == "REAL":
         v = struct.unpack(">f", raw)[0]
         return f"{v:.7g}"
+    if fmt == "TIME":
+        return format_time(struct.unpack(">i", raw)[0])
+    if fmt == "S5TIME":
+        return format_s5time(raw)
     if fmt.startswith("STRING"):
         max_len = tag.size - 2
         cur = min(raw[1], max_len)
@@ -209,6 +215,82 @@ def repr_char(b: int) -> str:
     if 32 <= b < 127 or b >= 160:
         return "'" + chr(b) + "'"
     return f"'${b:02X}'"
+
+
+# --------------------------------------------------------------------------- durations
+
+_DURATION_UNITS = (("D", 86_400_000), ("H", 3_600_000), ("M", 60_000), ("S", 1000), ("MS", 1))
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(MS|D|H|M|S)")
+_S5_BASES = (10, 100, 1000, 10_000)  # ms per count for time base 0..3
+S5TIME_MAX_MS = 999 * 10_000         # S5T#2H_46M_30S
+
+
+def _format_duration(ms: int) -> str:
+    """1d2h3m4s5ms -> '1D_2H_3M_4S_5MS' (TIA style), 0 -> '0MS'."""
+    parts = []
+    for unit, size in _DURATION_UNITS:
+        n, ms = divmod(ms, size)
+        if n:
+            parts.append(f"{n}{unit}")
+    return "_".join(parts) or "0MS"
+
+
+def format_time(ms: int) -> str:
+    return ("T#-" if ms < 0 else "T#") + _format_duration(abs(ms))
+
+
+def format_s5time(raw: bytes) -> str:
+    word = int.from_bytes(raw[:2], "big")
+    base = (word >> 12) & 0x3
+    digits = (word >> 8 & 0xF, word >> 4 & 0xF, word & 0xF)
+    if any(d > 9 for d in digits):
+        return f"16#{word:04X} (invalid BCD)"
+    count = digits[0] * 100 + digits[1] * 10 + digits[2]
+    return "S5T#" + _format_duration(count * _S5_BASES[base])
+
+
+def parse_duration(text: str, prefixes: tuple[str, ...]) -> int:
+    """Parse 'T#1h2m3s4ms', '1H_30M', '2.5s', '-T#5s' or plain integer ms."""
+    t = text.strip().upper().replace("_", "").replace(" ", "")
+    neg = t.startswith("-")
+    t = t.lstrip("-")
+    for p in prefixes:
+        if t.startswith(p):
+            t = t[len(p):]
+            break
+    if t.startswith("-"):
+        neg, t = True, t[1:]
+    if not t:
+        raise AddressError("Empty duration")
+    if t.isdigit():
+        ms = int(t)
+    else:
+        pos, ms = 0, 0.0
+        sizes = dict(_DURATION_UNITS)
+        for m in _DURATION_PART.finditer(t):
+            if m.start() != pos:
+                break
+            ms += float(m.group(1)) * sizes[m.group(2)]
+            pos = m.end()
+        if pos != len(t):
+            raise AddressError(f"'{text.strip()}' is not a duration (e.g. T#1H_30M_5S_250MS)")
+        ms = round(ms)
+    return -ms if neg else ms
+
+
+def encode_s5time(ms: int) -> bytes:
+    """Pick the finest time base that fits (like the Siemens converters);
+    the remainder below that base's resolution is truncated."""
+    if ms < 0:
+        raise AddressError("S5TIME cannot be negative")
+    if ms > S5TIME_MAX_MS:
+        raise AddressError("S5TIME maximum is S5T#2H_46M_30S")
+    for base, size in enumerate(_S5_BASES):
+        count = ms // size
+        if count <= 999:
+            bcd = int(f"{count:03d}", 16)
+            return ((base << 12) | bcd).to_bytes(2, "big")
+    raise AssertionError("unreachable")
 
 
 # --------------------------------------------------------------------------- encode
@@ -255,6 +337,16 @@ def encode(tag: Tag, text: str) -> bytes:
             return struct.pack(">f", float(text.strip().replace(",", ".")))
         except (ValueError, OverflowError):
             raise AddressError(f"'{text.strip()}' is not a REAL") from None
+
+    if fmt == "TIME":
+        ms = parse_duration(text, ("TIME#", "T#"))
+        try:
+            return struct.pack(">i", ms)
+        except struct.error:
+            raise AddressError("TIME range is T#-24D_20H_31M_23S_648MS .. T#24D_20H_31M_23S_647MS") from None
+
+    if fmt == "S5TIME":
+        return encode_s5time(parse_duration(text, ("S5TIME#", "S5T#")))
 
     if fmt == "CHAR":
         t = _unquote(text.strip())

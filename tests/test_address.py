@@ -1,3 +1,5 @@
+import struct
+
 import pytest
 from snap7 import Area
 
@@ -127,3 +129,86 @@ def test_plan_blocks_merges_and_splits():
     blocks = plan_blocks([(i, parse(f"DB1.DBD{i * 4}")) for i in range(10)], max_len=16)
     assert all(b.size <= 16 for b in blocks)
     assert sum(len(b.members) for b in blocks) == 10
+
+
+@pytest.mark.parametrize(
+    "raw, shown",
+    [
+        (0, "T#0MS"),
+        (1500, "T#1S_500MS"),
+        (90_061_001, "T#1D_1H_1M_1S_1MS"),
+        (-5000, "T#-5S"),
+        (2**31 - 1, "T#24D_20H_31M_23S_647MS"),
+        (-(2**31), "T#-24D_20H_31M_23S_648MS"),
+    ],
+)
+def test_time_decode(raw, shown):
+    assert decode(parse("MD0", "TIME"), struct.pack(">i", raw)) == shown
+
+
+@pytest.mark.parametrize(
+    "text, ms",
+    [
+        ("T#1S_500MS", 1500), ("t#1s500ms", 1500), ("TIME#2M", 120_000), ("1h30m", 5_400_000),
+        ("2.5s", 2500), ("250", 250), ("T#-5S", -5000), ("-T#5s", -5000), ("T#1D_1H_1M_1S_1MS", 90_061_001),
+    ],
+)
+def test_time_encode(text, ms):
+    t = parse("DB1.DBD0", "TIME")
+    assert encode(t, text) == struct.pack(">i", ms)
+
+
+@pytest.mark.parametrize("text", ["T#", "T#5X", "T#1S5", "T#25D", "abc", "S5T#1S"])
+def test_time_encode_errors(text):
+    with pytest.raises(AddressError):
+        encode(parse("MD0", "TIME"), text)
+
+
+@pytest.mark.parametrize(
+    "raw, shown",
+    [
+        (b"\x00\x00", "S5T#0MS"),
+        (b"\x01\x50", "S5T#1S_500MS"),      # base 10ms, 150
+        (b"\x12\x50", "S5T#25S"),           # base 100ms, 250
+        (b"\x29\x99", "S5T#16M_39S"),       # base 1s, 999
+        (b"\x39\x99", "S5T#2H_46M_30S"),    # base 10s, 999 (max)
+        (b"\xC1\x50", "S5T#1S_500MS"),      # unused top bits ignored
+        (b"\x00\x0A", "16#000A (invalid BCD)"),
+    ],
+)
+def test_s5time_decode(raw, shown):
+    assert decode(parse("MW0", "S5TIME"), raw) == shown
+
+
+@pytest.mark.parametrize(
+    "text, raw",
+    [
+        ("S5T#0MS", b"\x00\x00"),
+        ("S5T#1S_500MS", b"\x01\x50"),     # fits base 10ms
+        ("S5T#9S_990MS", b"\x09\x99"),
+        ("S5T#10S", b"\x11\x00"),          # needs base 100ms
+        ("S5TIME#25S", b"\x12\x50"),
+        ("S5T#2M", b"\x21\x20"),           # 120 s -> base 1s
+        ("S5T#2H_46M_30S", b"\x39\x99"),
+        ("S5T#10S_15MS", b"\x11\x00"),     # below resolution: truncated
+        ("1500", b"\x01\x50"),
+    ],
+)
+def test_s5time_encode(text, raw):
+    t = parse("MW0", "S5TIME")
+    assert encode(t, text) == raw
+    # and decoding the result gives a value we can re-encode identically
+    assert encode(t, decode(t, raw)) == raw
+
+
+@pytest.mark.parametrize("text", ["S5T#2H_46M_31S", "S5T#-1S", "T#1X"])
+def test_s5time_encode_errors(text):
+    with pytest.raises(AddressError):
+        encode(parse("MW0", "S5TIME"), text)
+
+
+def test_time_formats_need_right_width():
+    with pytest.raises(AddressError):
+        parse("MW0", "TIME")
+    with pytest.raises(AddressError):
+        parse("MD0", "S5TIME")

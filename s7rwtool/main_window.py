@@ -45,7 +45,8 @@ ABOUT_TEXT = f"""<h3>S7 R/W Tool {__version__}</h3>
 STRING: byte address + format <code>STRING[n]</code>, e.g. <code>DB1.DBB10</code>.</p>
 <p><b>Write value syntax</b><br>
 BOOL: TRUE/FALSE/1/0 · integers: <code>123</code>, <code>16#FF</code>, <code>2#1010</code> ·
-REAL: <code>1.5</code> · CHAR: <code>A</code> · STRING: <code>text</code></p>
+REAL: <code>1.5</code> · TIME: <code>T#1H_30M_5S</code> · S5TIME: <code>S5T#2S_500MS</code> ·
+CHAR: <code>A</code> · STRING: <code>text</code></p>
 <p><b>PLC prerequisites</b><br>
 S7-1200/1500: enable <i>Permit access with PUT/GET communication</i> in the CPU
 protection settings and use <b>non-optimized</b> DBs (optimized DBs have no absolute addresses).

@@ -54,8 +54,13 @@ Build on the OS you want to run on. A Windows `.exe` has to be built on Windows.
 |---|---|---|
 | X | BOOL | `TRUE`, `FALSE`, `1`, `0` |
 | B | BYTE, SINT, USINT, CHAR, HEX, BIN, STRING[n] | `16#FF`, `255`, `-5`, `A`, `2#1010_0101`, `text` |
-| W | INT, UINT, WORD, HEX, BIN | `-1234`, `16#FFFF`, `0x1234` |
-| D | REAL, DINT, UDINT, DWORD, HEX, BIN | `1.5`, `-100000`, `16#DEADBEEF` |
+| W | INT, UINT, WORD, S5TIME, HEX, BIN | `-1234`, `16#FFFF`, `0x1234`, `S5T#1S_500MS` |
+| D | REAL, DINT, UDINT, DWORD, TIME, HEX, BIN | `1.5`, `-100000`, `16#DEADBEEF`, `T#1H_30M` |
+
+TIME and S5TIME values are shown TIA-style (`T#1D_2H_3M_4S_5MS`, `S5T#2M_30S`). For writing, `T#`/`S5T#`
+prefixes, lower case, no underscores (`t#1h30m`), decimals (`2.5s`) and plain milliseconds (`1500`) all work.
+S5TIME uses the finest time base that fits (max `S5T#2H_46M_30S`). Anything below that base's
+resolution is truncated, as in the Siemens converters.
 
 `STRING[n]` uses the byte address where the string starts and occupies n+2 bytes.
 
