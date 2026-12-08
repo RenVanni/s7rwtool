@@ -56,9 +56,8 @@ S7-1200/1500: enable <i>Permit access with PUT/GET communication</i> in the CPU
 protection settings and use <b>non-optimized</b> DBs (optimized DBs have no absolute addresses).
 Typical rack/slot: S7-1200/1500 → 0/1 (or 0/0), S7-300 → 0/2, S7-400 → see hardware config.</p>
 <p><b>SSH gateway</b><br>
-Tick <i>via gateway</i> to reach PLCs through an on-site Linux server over SSH (port 102 only).
-<i>Gateway…</i> generates the key and shows the text to paste on the server. Only PLC addresses
-in the allowed range (default 192.168.0.0/16) are accepted.</p>
+Tick <i>via gateway</i> to reach PLCs through an on-site Linux server over SSH (port 102).
+<i>Gateway…</i> generates the key and shows the line for the server's authorized_keys.</p>
 <p style="color:#c33"><b>Warning:</b> writing to a running PLC changes the process.
 Make sure it is safe before pressing Write.</p>
 """
@@ -350,12 +349,8 @@ class MainWindow(QMainWindow):
         run_in_background(job, done, fail)
 
     def _gateway_job(self, ip: str, rack: int, slot: int):
-        """Prepare a background job that connects the PLC through the SSH gateway.
-
-        The range check runs here first (GUI thread) and again in ``open_forward``.
-        """
+        """Prepare a background job that connects the PLC through the SSH gateway."""
         cfg = load_gateway_config()
-        gw.check_target(ip, cfg.allowed_range)
         if self.gateway is None or self.gateway.cfg != cfg:
             self._close_gateway()
             self.gateway = gw.Gateway(cfg)

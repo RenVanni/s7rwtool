@@ -68,37 +68,27 @@ BOOL writes use S7 bit access, so the other bits in the same byte are not touche
 
 ## Remote access through an SSH gateway
 
-When the PLCs (`192.168.0.0/16`) are only reachable on site, the tool can connect through an
-on-site Linux server over SSH. The server's own sshd forwards TCP port 102 to the PLC. Nothing is
-installed on the server except one `authorized_keys` line and an `sshd_config` `Match` block.
+When the PLCs are only reachable on site, the tool can connect through an on-site Linux server
+over SSH. The server's own sshd forwards TCP port 102 to the PLC.
 
 1. **Gateway…** → enter the server's host, SSH port and user (default `plcproxy`), then press
    **Generate key…**. This creates an ed25519 key pair in the app config folder
    (`%APPDATA%\s7rwtool\` or `~/.config/s7rwtool/`). The private key never leaves the laptop.
    A passphrase is optional. If you set one, the app asks for it on connect and keeps it only
-   in memory. Keys from an SSH agent (Windows OpenSSH agent, Pageant) are tried first.
-2. **Copy server text** and apply it on the server as root. It contains:
-   - `useradd -m -s /usr/sbin/nologin plcproxy`
-   - the `authorized_keys` line: `restrict,port-forwarding ssh-ed25519 AAAA… s7rwtool@<host> <date>`
-   - a `Match User plcproxy` block with `AllowTcpForwarding local`, `PermitOpen *:102`,
-     `ForceCommand /usr/sbin/nologin` and no TTY, X11 or agent forwarding.
-     Put it at the **end** of `sshd_config`, after all global settings.
-   - `sshd -t`, a reload, and an `sshd -T -C user=plcproxy,…` command to check that it applies.
+   in memory. Only this key file is used; SSH agents are not.
+2. **Copy line** and add it to the gateway user's `~/.ssh/authorized_keys` on the server:
+   `restrict,port-forwarding ssh-ed25519 AAAA… s7rwtool@<host> <date>`.
+   The server's sshd must allow local forwarding to port 102 for that user.
 3. Tick **via gateway** and press **Connect** as usual. On first use the app shows the server's
    host key fingerprint. Compare it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the
    server before you accept. The key is then pinned in the app's own `known_hosts`. A changed
    key is refused. **Gateway… → Forget host key** clears it.
 
 Switching PLCs reuses the same SSH session. Each connect opens a local `127.0.0.1` port that
-forwards to `<PLC IP>:102`.
+forwards to `<PLC IP>:102`. The app does not restrict which addresses can be reached. The
+server's sshd configuration and the network firewall decide that.
 
-> **The address range is enforced only by the app.** OpenSSH can't limit forwarding to a
-> CIDR, so the server allows port 102 on any host it can reach. The app only accepts literal
-> IPs inside the *Allowed PLC range* (default `192.168.0.0/16`). Hostnames are refused because
-> the server would resolve them. The network firewall still limits what the server can reach.
-
-QSettings stores only the host, port, user, key path, range and the agent option. It never
-stores passphrases.
+QSettings stores only the host, port, user and key path. It never stores passphrases.
 
 ## PLC prerequisites
 

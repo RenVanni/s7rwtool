@@ -51,12 +51,12 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
 - Never commit saved watch tables (`*.json`/`*.csv` from the app). They hold real plant addresses and IPs.
 
 ## SSH gateway
-Reaches PLCs on `192.168.0.0/16` through an on-site Linux server, using SSH local forwarding to
+Reaches PLCs through an on-site Linux server, using SSH local forwarding to
 `<ip>:102` (paramiko, in-process).
 - `s7rwtool/gateway.py` (no Qt) contains:
   - `Gateway`: the SSH session, kept across PLC connects
   - `open_forward(ip)` → `Forward`, a `127.0.0.1:<ephemeral>` listener bridged to a `direct-tcpip` channel
-  - `check_target`, `generate_key`, `server_setup_text`, and the host key pin helpers
+  - `generate_key`, `authorized_keys_line`, and the host key pin helpers
 - `s7rwtool/gateway_dialog.py`: the settings dialog and QSettings load/save (`gateway/*` keys).
 - Flow in `main_window.py`:
   - `Gateway.connect` raises `HostKeyUnknown` or `PassphraseRequired`.
@@ -66,12 +66,12 @@ Reaches PLCs on `192.168.0.0/16` through an on-site Linux server, using SSH loca
 - **Fixed constraints from the user:**
   - Nothing on the server except an `authorized_keys` line and an `sshd_config` `Match` block.
   - No device catalog, no forced-command or relay scripts, no firewall changes.
-- **The server allows `PermitOpen *:102`,** because OpenSSH can't express a CIDR. The range check
-  (`check_target`, called in `open_forward` and before connecting) exists **only in the app**.
-  - Never remove it or treat it as optional.
-  - Hostnames are refused, because the server would resolve them.
+- **No IP range check in the app** (removed at the user's request, because an app-side-only check
+  isn't a real restriction). The server's sshd config and the network firewall decide what is reachable.
+- Auth uses only the configured key file. No SSH agent support (removed at the user's request).
+- The dialog shows only the `authorized_keys` line. The sshd `Match` block is the server admin's job.
 - **The app generates the ed25519 key** in its config folder, never in the repo. Never commit private
-  keys or generated server snippets with real hostnames.
+  keys.
 - The tunnel plugs in through the existing port argument:
   `PlcClient.connect("127.0.0.1", rack, slot, port=<ephemeral>)`. Don't change the snap7 call
   path for it.

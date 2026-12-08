@@ -1,9 +1,7 @@
 """SSH gateway: reach PLCs through an on-site Linux server by SSH local forwarding.
 
-The server's sshd does the forwarding (``direct-tcpip`` to ``<ip>:102``). The server only
-has an ``authorized_keys`` line and an ``sshd_config`` ``Match`` block with
-``PermitOpen *:102``. OpenSSH cannot express a CIDR there, so **the allowed PLC range is
-enforced only here**, in :func:`check_target`, before any channel is opened.
+The server's sshd does the forwarding (``direct-tcpip`` to ``<ip>:102``). Which hosts it
+may reach is up to the server's sshd configuration and the network firewall.
 
 snap7 owns its socket, so each forward is a ``127.0.0.1:<ephemeral>`` listener bridged to an
 SSH channel; ``PlcClient.connect("127.0.0.1", rack, slot, port=fwd.local_port)`` uses it.
@@ -15,7 +13,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import ipaddress
 import os
 import socket
 import socketserver
@@ -29,7 +26,6 @@ import paramiko
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-DEFAULT_RANGE = "192.168.0.0/16"
 DEFAULT_USER = "plcproxy"
 S7_PORT = 102
 KEEPALIVE_S = 30
@@ -41,10 +37,6 @@ CONNECT_TIMEOUT_S = 10.0
 
 class GatewayError(Exception):
     """Base class for gateway problems shown to the user."""
-
-
-class TargetNotAllowed(GatewayError):
-    """The PLC address is not a literal IP inside the allowed range."""
 
 
 class HostKeyUnknown(GatewayError):
@@ -60,7 +52,7 @@ class HostKeyMismatch(GatewayError):
 
 
 class PassphraseRequired(GatewayError):
-    """The private key is encrypted and no agent key was accepted."""
+    """The private key is encrypted and no (or a wrong) passphrase was given."""
 
 
 # ====================================================================== paths
@@ -92,41 +84,13 @@ class GatewayConfig:
     port: int = 22
     user: str = DEFAULT_USER
     key_path: str = ""
-    allowed_range: str = DEFAULT_RANGE
     known_hosts: str = ""
-    #: Try keys from an SSH agent (Windows OpenSSH agent / Pageant / ssh-agent) first.
-    allow_agent: bool = True
 
     def key_file(self) -> Path:
         return Path(self.key_path) if self.key_path else default_key_path()
 
     def known_hosts_file(self) -> Path:
         return Path(self.known_hosts) if self.known_hosts else default_known_hosts()
-
-
-def parse_range(allowed_range: str) -> ipaddress.IPv4Network:
-    try:
-        net = ipaddress.ip_network(allowed_range.strip(), strict=True)
-    except ValueError as e:
-        raise GatewayError(f"Invalid allowed range {allowed_range!r}: {e}") from None
-    if not isinstance(net, ipaddress.IPv4Network):
-        raise GatewayError("The allowed range must be an IPv4 network")
-    return net
-
-
-def check_target(ip: str, allowed_range: str = DEFAULT_RANGE) -> str:
-    """Return the normalised IP if it may be reached through the gateway.
-
-    Hostnames are refused: the server would resolve them, so they could point anywhere.
-    """
-    net = parse_range(allowed_range)
-    try:
-        addr = ipaddress.ip_address(ip.strip())
-    except ValueError:
-        raise TargetNotAllowed(f"{ip!r} is not an IP address (hostnames are not allowed via the gateway)") from None
-    if addr not in net:
-        raise TargetNotAllowed(f"{addr} is outside the allowed gateway range {net}")
-    return str(addr)
 
 
 # ====================================================================== keys
@@ -168,33 +132,9 @@ def read_public_key(path: Path) -> str:
     return pub_path.read_text(encoding="ascii").strip()
 
 
-def server_setup_text(public_line: str, user: str = DEFAULT_USER) -> str:
-    """Text the admin pastes on the gateway server. Nothing else is installed there."""
-    return f"""\
-# 1. Create the gateway user (no shell):
-sudo useradd -m -s /usr/sbin/nologin {user}
-sudo install -d -m 700 -o {user} -g {user} /home/{user}/.ssh
-
-# 2. /home/{user}/.ssh/authorized_keys (owner {user}, mode 600) — one line:
-restrict,port-forwarding {public_line}
-
-# 3. At the END of /etc/ssh/sshd_config (after all global settings):
-Match User {user}
-    AllowTcpForwarding local
-    PermitOpen *:{S7_PORT}
-    PermitTTY no
-    X11Forwarding no
-    AllowAgentForwarding no
-    ForceCommand /usr/sbin/nologin
-
-# 4. Check and reload:
-sudo sshd -t && sudo systemctl reload sshd    # Debian/Ubuntu: ssh instead of sshd
-sudo sshd -T -C user={user},host=x,addr=1.2.3.4 | grep -iE 'permitopen|allowtcpforwarding'
-#    expected: allowtcpforwarding local / permitopen *:{S7_PORT}
-
-# Note: sshd allows port {S7_PORT} on any host the server can reach. The range limit
-# ({DEFAULT_RANGE} by default) is enforced by S7 R/W Tool, not by the server.
-"""
+def authorized_keys_line(public_line: str) -> str:
+    """The one line to add to the gateway user's ``~/.ssh/authorized_keys``."""
+    return f"restrict,port-forwarding {public_line}"
 
 
 def fingerprint(key: paramiko.PKey) -> str:
@@ -385,7 +325,6 @@ class Gateway:
     def __init__(self, cfg: GatewayConfig) -> None:
         if not cfg.host:
             raise GatewayError("No gateway host configured")
-        parse_range(cfg.allowed_range)
         self.cfg = cfg
         self._client: paramiko.SSHClient | None = None
         self._lock = threading.Lock()
@@ -398,6 +337,7 @@ class Gateway:
     def connect(self, passphrase: str | None = None) -> None:
         """Open the SSH session. Must not run on the GUI thread.
 
+        Authenticates only with the configured key file (no SSH agent).
         Raises :class:`HostKeyUnknown` if the host key is not pinned yet (the caller asks
         the user, calls :func:`pin_host_key`, then retries), :class:`HostKeyMismatch`, or
         :class:`PassphraseRequired`.
@@ -412,21 +352,16 @@ class Gateway:
                 raise HostKeyUnknown(cfg.host, cfg.port, fetch_host_key(cfg))
 
             key_file = cfg.key_file()
-            pkey: paramiko.PKey | None = None
-            encrypted = False
-            if key_file.exists():
-                try:
-                    pkey = _load_key(key_file, passphrase)
-                except PassphraseRequired:
-                    encrypted = True
-                except (paramiko.SSHException, ValueError) as e:
-                    if passphrase:
-                        raise PassphraseRequired(f"Wrong passphrase for {key_file}") from e
-                    raise GatewayError(f"Cannot load key {key_file}: {e}") from e
-            elif not cfg.allow_agent:
+            if not key_file.exists():
                 raise GatewayError(f"Key file {key_file} not found — generate one in Gateway settings")
-            if encrypted and not cfg.allow_agent:
-                raise PassphraseRequired(f"Key {key_file} is encrypted — enter its passphrase")
+            try:
+                pkey = _load_key(key_file, passphrase)
+            except PassphraseRequired as e:
+                raise PassphraseRequired(f"Key {key_file} is encrypted — enter its passphrase") from e
+            except (paramiko.SSHException, ValueError) as e:
+                if passphrase:
+                    raise PassphraseRequired(f"Wrong passphrase for {key_file}") from e
+                raise GatewayError(f"Cannot load key {key_file}: {e}") from e
 
             client = paramiko.SSHClient()
             client.load_host_keys(str(cfg.known_hosts_file()))
@@ -437,7 +372,7 @@ class Gateway:
                     port=cfg.port,
                     username=cfg.user,
                     pkey=pkey,
-                    allow_agent=cfg.allow_agent,
+                    allow_agent=False,
                     look_for_keys=False,
                     timeout=CONNECT_TIMEOUT_S,
                     banner_timeout=CONNECT_TIMEOUT_S,
@@ -451,8 +386,6 @@ class Gateway:
                 ) from e
             except paramiko.AuthenticationException as e:
                 client.close()
-                if encrypted:
-                    raise PassphraseRequired(f"Key {key_file} is encrypted — enter its passphrase") from e
                 raise GatewayError(f"Gateway authentication failed for {cfg.user}@{cfg.host}: {e}") from e
             except (paramiko.SSHException, OSError) as e:
                 client.close()
@@ -462,8 +395,10 @@ class Gateway:
             self._client = client
 
     def open_forward(self, ip: str, port: int = S7_PORT) -> Forward:
-        """Check the target against the allowed range, then bridge a local port to it."""
-        target = check_target(ip, self.cfg.allowed_range)
+        """Bridge a new local port to ``ip:port`` through the gateway."""
+        target = ip.strip()
+        if not target:
+            raise GatewayError("No PLC address given")
         t = self._client.get_transport() if self._client else None
         if not (t and t.is_active()):
             raise GatewayError("Gateway session is not connected")

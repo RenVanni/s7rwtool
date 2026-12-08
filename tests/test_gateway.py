@@ -1,4 +1,4 @@
-"""SSH gateway: key generation, range check, host key pinning and the forwarder end to end.
+"""SSH gateway: key generation, host key pinning and the forwarder end to end.
 
 The end-to-end tests run a paramiko ``ServerInterface`` as a stand-in for the site's sshd.
 It accepts ``direct-tcpip`` to any destination (like ``PermitOpen *:102``), records what was
@@ -29,31 +29,6 @@ def _free_port() -> int:
 # ====================================================================== pure helpers
 
 
-@pytest.mark.parametrize("ip", ["192.168.0.1", "192.168.255.254", " 192.168.10.20 "])
-def test_check_target_allows_range(ip):
-    assert gw.check_target(ip) == ip.strip()
-
-
-@pytest.mark.parametrize(
-    "ip", ["10.0.0.1", "192.169.0.1", "127.0.0.1", "0.0.0.0", "plc.local", "localhost", "::1", "", "192.168.1"]
-)
-def test_check_target_rejects(ip):
-    with pytest.raises(gw.TargetNotAllowed):
-        gw.check_target(ip)
-
-
-def test_check_target_custom_range():
-    assert gw.check_target("10.1.2.3", "10.1.0.0/16") == "10.1.2.3"
-    with pytest.raises(gw.TargetNotAllowed):
-        gw.check_target("192.168.0.1", "10.1.0.0/16")
-
-
-@pytest.mark.parametrize("bad", ["192.168.1.0/16", "nonsense", "fe80::/10", ""])
-def test_invalid_range(bad):
-    with pytest.raises(gw.GatewayError):
-        gw.check_target("192.168.0.1", bad)
-
-
 def test_generate_key_plain(tmp_path):
     path = tmp_path / "sub" / "id"
     line = gw.generate_key(path, comment="s7rwtool@test 2026-12-08")
@@ -74,14 +49,10 @@ def test_generate_key_passphrase(tmp_path):
     assert paramiko.Ed25519Key.from_private_key_file(str(path), password="s3cret").get_name() == "ssh-ed25519"
 
 
-def test_server_setup_text():
-    text = gw.server_setup_text("ssh-ed25519 AAAAkey s7rwtool@x", user="plcproxy")
-    assert "restrict,port-forwarding ssh-ed25519 AAAAkey s7rwtool@x" in text
-    assert "Match User plcproxy" in text
-    assert "PermitOpen *:102" in text
-    assert "AllowTcpForwarding local" in text
-    assert "ForceCommand /usr/sbin/nologin" in text
-    assert "useradd -m -s /usr/sbin/nologin plcproxy" in text
+def test_authorized_keys_line():
+    line = gw.authorized_keys_line("ssh-ed25519 AAAAkey s7rwtool@x")
+    assert line == "restrict,port-forwarding ssh-ed25519 AAAAkey s7rwtool@x"
+    assert "\n" not in line
 
 
 def test_fingerprint_matches_openssh_format(tmp_path):
@@ -203,7 +174,7 @@ def site(tmp_path):
     sshd.authorized.add(paramiko.PKey.from_path(key_path).asbytes())
     cfg = gw.GatewayConfig(
         host="127.0.0.1", port=sshd.port, key_path=str(key_path),
-        known_hosts=str(tmp_path / "known_hosts"), allow_agent=False,
+        known_hosts=str(tmp_path / "known_hosts"),
     )
     yield cfg, sshd, db1, line
     sshd.close()
@@ -282,17 +253,26 @@ def test_read_write_through_tunnel(site):
         g.close()
 
 
-def test_out_of_range_never_reaches_server(site):
+def test_any_address_is_forwarded_as_given(site):
+    """No range check in the app: the server's sshd decides what it may reach."""
     cfg, sshd, _, _ = site
     g = gw.Gateway(_pinned(cfg, sshd))
     g.connect()
     try:
-        for ip in ("10.0.0.5", "127.0.0.1", "gateway.example"):
-            with pytest.raises(gw.TargetNotAllowed):
-                g.open_forward(ip)
-        assert sshd.requested == []
+        for ip in ("10.0.0.5", " 172.16.1.2 ", "plc-line3.local"):
+            g.open_forward(ip).close()
+        assert sshd.requested == [("10.0.0.5", 102), ("172.16.1.2", 102), ("plc-line3.local", 102)]
+        with pytest.raises(gw.GatewayError):
+            g.open_forward("  ")
     finally:
         g.close()
+
+
+def test_missing_key_file(site, tmp_path):
+    cfg, sshd, _, _ = site
+    cfg.key_path = str(tmp_path / "nope")
+    with pytest.raises(gw.GatewayError, match="not found"):
+        gw.Gateway(_pinned(cfg, sshd)).connect()
 
 
 def test_server_refusal_is_reported(site):
