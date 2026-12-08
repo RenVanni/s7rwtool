@@ -9,6 +9,7 @@ import io
 import logging
 import socket
 import struct
+import sys
 import threading
 
 import paramiko
@@ -36,7 +37,8 @@ def test_generate_key_plain(tmp_path):
     assert gw.read_public_key(path) == line
     key = paramiko.Ed25519Key.from_private_key_file(str(path))
     assert line.split()[1] == key.get_base64()
-    assert (path.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":  # Windows has no POSIX modes; the profile folder's ACL applies
+        assert (path.stat().st_mode & 0o777) == 0o600
     with pytest.raises(gw.GatewayError):
         gw.generate_key(path)  # never overwrite
 
