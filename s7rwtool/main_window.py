@@ -12,10 +12,12 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -31,7 +33,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from . import gateway as gw
 from .address import FORMAT_CHOICES, AddressError, encode
+from .gateway_dialog import GatewayDialog, load_gateway_config
 from .model import COL_ADDR, COL_FMT, COL_NAME, COL_VALUE, COL_WRITE, WatchModel
 from .plc import ConnectionLost, PlcClient
 from .worker import Poller, run_in_background
@@ -51,6 +55,10 @@ CHAR: <code>A</code> · STRING: <code>text</code></p>
 S7-1200/1500: enable <i>Permit access with PUT/GET communication</i> in the CPU
 protection settings and use <b>non-optimized</b> DBs (optimized DBs have no absolute addresses).
 Typical rack/slot: S7-1200/1500 → 0/1 (or 0/0), S7-300 → 0/2, S7-400 → see hardware config.</p>
+<p><b>SSH gateway</b><br>
+Tick <i>via gateway</i> to reach PLCs through an on-site Linux server over SSH (port 102 only).
+<i>Gateway…</i> generates the key and shows the text to paste on the server. Only PLC addresses
+in the allowed range (default 192.168.0.0/16) are accepted.</p>
 <p style="color:#c33"><b>Warning:</b> writing to a running PLC changes the process.
 Make sure it is safe before pressing Write.</p>
 """
@@ -128,6 +136,10 @@ class MainWindow(QMainWindow):
         self.connected = False
         self.busy = False
         self.current_file: Path | None = None
+        # SSH gateway: the session is kept across PLC connects; the forward is per connect.
+        self.gateway: gw.Gateway | None = None
+        self.forward: gw.Forward | None = None
+        self._gw_passphrase: str | None = None  # memory only, never saved
 
         self.model = WatchModel(self)
         self.model.tagsChanged.connect(self._push_items_to_poller)
@@ -159,6 +171,12 @@ class MainWindow(QMainWindow):
         conn.addWidget(QLabel("IP:")); conn.addWidget(self.ip_edit)
         conn.addWidget(QLabel("Rack:")); conn.addWidget(self.rack_spin)
         conn.addWidget(QLabel("Slot:")); conn.addWidget(self.slot_spin)
+        self.gw_check = QCheckBox("via gateway")
+        self.gw_check.setToolTip("Connect through the SSH gateway server (set it up with Gateway…)")
+        self.gw_btn = QToolButton(); self.gw_btn.setText("Gateway…")
+        self.gw_btn.setToolTip("SSH gateway settings, key and server setup text")
+        self.gw_btn.clicked.connect(self._gateway_settings)
+        conn.addWidget(self.gw_check); conn.addWidget(self.gw_btn)
         conn.addWidget(self.connect_btn)
         conn.addSpacing(8); conn.addWidget(self.led); conn.addWidget(self.status_lbl)
         conn.addStretch(1)
@@ -256,7 +274,7 @@ class MainWindow(QMainWindow):
         self.read_btn.setEnabled(online)
         self.write_btn.setEnabled(online)
         self.cyclic_btn.setEnabled(self.connected)
-        for w in (self.ip_edit, self.rack_spin, self.slot_spin):
+        for w in (self.ip_edit, self.rack_spin, self.slot_spin, self.gw_check, self.gw_btn):
             w.setEnabled(not self.connected and not self.busy)
         self.connect_btn.setEnabled(not (self.busy and not self.connected))
         self.connect_btn.setText("Disconnect" if self.connected else "Connect")
@@ -275,14 +293,30 @@ class MainWindow(QMainWindow):
         if not ip:
             self.statusBar().showMessage("Enter the PLC IP address")
             return
+        self._connect(ip, rack, slot, self.gw_check.isChecked())
+
+    def _connect(self, ip: str, rack: int, slot: int, via_gateway: bool) -> None:
+        if via_gateway:
+            try:
+                job = self._gateway_job(ip, rack, slot)
+                where = f" via {self.gateway.cfg.host}"
+            except gw.GatewayError as e:
+                self.statusBar().showMessage(f"Gateway: {e}")
+                return
+        else:
+            job, where = (lambda: (self.plc.connect(ip, rack, slot), None)), ""
+
         self.busy = True
-        self.status_lbl.setText(f"Connecting to {ip} …")
+        self.status_lbl.setText(f"Connecting to {ip}{where} …")
         self._update_state()
 
-        def done(info):
+        def done(result):
+            info, self.forward = result
             self.busy = False
             self.connected = True
-            self.status_lbl.setText(f"Connected to {ip} (R{rack}/S{slot}) · CPU {info.cpu_state} · PDU {info.pdu}")
+            self.status_lbl.setText(
+                f"Connected to {ip}{where} (R{rack}/S{slot}) · CPU {info.cpu_state} · PDU {info.pdu}"
+            )
             self.statusBar().showMessage("Connected", 3000)
             self._update_state()
 
@@ -290,10 +324,87 @@ class MainWindow(QMainWindow):
             self.busy = False
             self.connected = False
             self.status_lbl.setText("Disconnected")
-            self.statusBar().showMessage(f"Connection failed: {e}")
             self._update_state()
+            retry = lambda: self._connect(ip, rack, slot, via_gateway)  # noqa: E731
+            if isinstance(e, gw.HostKeyUnknown):
+                if self._confirm_host_key(e):
+                    retry()
+                else:
+                    self.statusBar().showMessage("Host key not confirmed — not connected")
+            elif isinstance(e, gw.PassphraseRequired):
+                self._gw_passphrase = None
+                pw, ok = QInputDialog.getText(
+                    self, "Gateway key passphrase", f"{e}\n\nPassphrase:", QLineEdit.Password
+                )
+                if ok and pw:
+                    self._gw_passphrase = pw
+                    retry()
+                else:
+                    self.statusBar().showMessage("No passphrase — not connected")
+            elif isinstance(e, gw.HostKeyMismatch):
+                self.statusBar().showMessage("Gateway host key mismatch — not connected")
+                QMessageBox.critical(self, "Gateway host key changed", str(e))
+            else:
+                self.statusBar().showMessage(f"Connection failed: {e}")
 
-        run_in_background(lambda: self.plc.connect(ip, rack, slot), done, fail)
+        run_in_background(job, done, fail)
+
+    def _gateway_job(self, ip: str, rack: int, slot: int):
+        """Prepare a background job that connects the PLC through the SSH gateway.
+
+        The range check runs here first (GUI thread) and again in ``open_forward``.
+        """
+        cfg = load_gateway_config()
+        gw.check_target(ip, cfg.allowed_range)
+        if self.gateway is None or self.gateway.cfg != cfg:
+            self._close_gateway()
+            self.gateway = gw.Gateway(cfg)
+        gateway, passphrase, plc = self.gateway, self._gw_passphrase, self.plc
+
+        def job():
+            gateway.connect(passphrase)  # no-op while the session is alive
+            fwd = gateway.open_forward(ip)
+            try:
+                return plc.connect("127.0.0.1", rack, slot, port=fwd.local_port), fwd
+            except BaseException:
+                fwd.close()
+                raise
+
+        return job
+
+    def _confirm_host_key(self, e: gw.HostKeyUnknown) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Confirm gateway host key")
+        box.setText(
+            f"First connection to <b>{gw.host_label(e.host, e.port)}</b>.<br><br>"
+            f"Server key ({e.key.get_name()}):<br><code>{gw.fingerprint(e.key)}</code><br><br>"
+            "Compare it with the server's own fingerprint before trusting it:<br>"
+            "<code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code><br><br>"
+            "Trust and pin this key?"
+        )
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        if box.exec() != QMessageBox.Yes:
+            return False
+        gw.pin_host_key(self.gateway.cfg, e.key)
+        return True
+
+    def _gateway_settings(self) -> None:
+        dlg = GatewayDialog(load_gateway_config(), self)
+        if dlg.exec() and self.gateway is not None and self.gateway.cfg != load_gateway_config():
+            self._close_gateway()
+
+    def _close_gateway(self) -> None:
+        if self.gateway is not None:
+            self.gateway.close()
+            self.gateway = None
+        self._gw_passphrase = None
+
+    def _close_forward(self) -> None:
+        if self.forward is not None:
+            self.forward.close()
+            self.forward = None
 
     def _disconnect(self, message: str) -> None:
         self._stop_poller()
@@ -301,13 +412,17 @@ class MainWindow(QMainWindow):
         self.cyclic_btn.setChecked(False)
         self.cyclic_btn.blockSignals(False)
         self.plc.disconnect()
+        self._close_forward()
         self.connected = False
         self.busy = False
         self.status_lbl.setText(message)
         self._update_state()
 
     def _connection_lost(self, msg: str) -> None:
+        via_gateway = self.forward is not None
         self._disconnect("Connection lost")
+        if via_gateway and not (self.gateway and self.gateway.alive):
+            msg = f"SSH gateway session dropped ({msg})"
         self.statusBar().showMessage(f"Connection lost: {msg} — press Connect to retry")
 
     # ================================================================== reading
@@ -538,6 +653,7 @@ class MainWindow(QMainWindow):
                 self._apply_session(json.loads(raw))
             except Exception:
                 pass
+        self.gw_check.setChecked(s.value("gateway/enabled", False, type=bool))
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
@@ -545,7 +661,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._stop_poller()
         self.plc.disconnect()
+        self._close_forward()
+        self._close_gateway()
         s = QSettings()
+        s.setValue("gateway/enabled", self.gw_check.isChecked())
         s.setValue("session", json.dumps(self._session_dict()))
         s.setValue("geometry", self.saveGeometry())
         super().closeEvent(event)

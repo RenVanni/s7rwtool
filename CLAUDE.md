@@ -32,7 +32,7 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
   one-shot jobs whose callbacks run on the GUI thread.
 - `s7rwtool/model.py`: `WatchModel` table model. It always keeps an empty last row. Rows are
   keyed by `Row.id`, not by index, because rows can change while polling runs.
-- `s7rwtool/main_window.py`: the UI, connect/read/write flows, JSON/CSV save/load, and
+- `s7rwtool/main_window.py`: the UI, connect/read/write flows (direct or via the SSH gateway), JSON/CSV save/load, and
   session restore through QSettings.
 
 ## Conventions and gotchas
@@ -49,3 +49,34 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
 - The snap7 test server ignores the bit offset of bit writes. Don't write tests that expect
   neighbouring bits to be preserved.
 - Never commit saved watch tables (`*.json`/`*.csv` from the app). They hold real plant addresses and IPs.
+
+## SSH gateway
+Reaches PLCs on `192.168.0.0/16` through an on-site Linux server, using SSH local forwarding to
+`<ip>:102` (paramiko, in-process).
+- `s7rwtool/gateway.py` (no Qt) contains:
+  - `Gateway`: the SSH session, kept across PLC connects
+  - `open_forward(ip)` → `Forward`, a `127.0.0.1:<ephemeral>` listener bridged to a `direct-tcpip` channel
+  - `check_target`, `generate_key`, `server_setup_text`, and the host key pin helpers
+- `s7rwtool/gateway_dialog.py`: the settings dialog and QSettings load/save (`gateway/*` keys).
+- Flow in `main_window.py`:
+  - `Gateway.connect` raises `HostKeyUnknown` or `PassphraseRequired`.
+  - The GUI thread asks the user, then retries the background job.
+  - The passphrase is kept only in memory.
+- Tests: `tests/test_gateway.py` puts a paramiko `ServerInterface` "sshd" in front of snap7's `Server`.
+- **Fixed constraints from the user:**
+  - Nothing on the server except an `authorized_keys` line and an `sshd_config` `Match` block.
+  - No device catalog, no forced-command or relay scripts, no firewall changes.
+- **The server allows `PermitOpen *:102`,** because OpenSSH can't express a CIDR. The range check
+  (`check_target`, called in `open_forward` and before connecting) exists **only in the app**.
+  - Never remove it or treat it as optional.
+  - Hostnames are refused, because the server would resolve them.
+- **The app generates the ed25519 key** in its config folder, never in the repo. Never commit private
+  keys or generated server snippets with real hostnames.
+- The tunnel plugs in through the existing port argument:
+  `PlcClient.connect("127.0.0.1", rack, slot, port=<ephemeral>)`. Don't change the snap7 call
+  path for it.
+- Host key:
+  - Confirm it on first use, then pin it in the app's own `known_hosts` and use `RejectPolicy`.
+  - Never use `AutoAddPolicy`.
+- paramiko 5: `PKey.from_path(path, password=<bytes>)`. An encrypted key without a password raises
+  `TypeError`, not `PasswordRequiredException` (handled in `_load_key`).
