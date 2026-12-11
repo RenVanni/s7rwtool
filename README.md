@@ -39,6 +39,8 @@ Build on the OS you want to run on. A Windows `.exe` has to be built on Windows.
 5. **Save…/Open…** stores the table as JSON (including connection settings) or CSV
    (columns `name,address,format,write`). It's editable in Excel. Ctrl+C / Ctrl+V copy and
    paste cells as tab-separated text. The last session is restored on start.
+   Opening a table while connected asks first. If you agree, it stops cyclic reading and any
+   signal injection and disconnects, because the table can change the PLC address.
 
 ### Addresses
 

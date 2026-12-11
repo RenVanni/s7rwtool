@@ -717,8 +717,9 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
+        p = Path(path)
+        # Read the file first, so a bad file never costs the connection.
         try:
-            p = Path(path)
             if p.suffix.lower() == ".csv":
                 with p.open(newline="", encoding="utf-8-sig") as f:
                     sample = f.read(2048); f.seek(0)
@@ -727,14 +728,52 @@ class MainWindow(QMainWindow):
                         {k.strip().lower(): (v or "") for k, v in row.items() if k}
                         for row in csv.DictReader(f, dialect=dialect)
                     ]
+                data = None
+            else:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("not a watch table (expected a JSON object)")
+        except Exception as e:
+            QMessageBox.warning(self, "Open failed", f"Could not load {path}:\n{e}")
+            return
+        if not self._release_connection_for_load(p.name):
+            return
+        try:
+            if data is None:
                 self.model.load_list(rows)
             else:
-                self._apply_session(json.loads(p.read_text(encoding="utf-8")))
+                self._apply_session(data)
             self.current_file = p
             self.setWindowTitle(f"S7 R/W Tool — {p.name}")
             self.statusBar().showMessage(f"Loaded {p}", 4000)
         except Exception as e:
             QMessageBox.warning(self, "Open failed", f"Could not load {path}:\n{e}")
+
+    def _release_connection_for_load(self, name: str) -> bool:
+        """A loaded table replaces the rows and (JSON) the connection settings, so it
+        must not stay attached to the current PLC. Ask, then disconnect."""
+        if self.busy and not self.connected:
+            self.statusBar().showMessage("Connecting… wait until it finishes before opening a table")
+            return False
+        if not self.connected:
+            return True
+        what = "Cyclic reading, the signal injection and the connection" if self.injector else (
+            "Cyclic reading and the connection" if self.poller else "The connection")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Open watch table")
+        box.setText(
+            f"Connected to <b>{self.ip_edit.text().strip()}</b>.<br><br>"
+            f"Opening <b>{name}</b> replaces the table and may change the PLC address. "
+            f"{what} will be stopped first.<br><br>Disconnect and open?"
+        )
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        if box.exec() != QMessageBox.Yes:
+            self.statusBar().showMessage("Not opened — still connected", 4000)
+            return False
+        self._disconnect("Disconnected (table opened)")
+        return True
 
     def _save(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
