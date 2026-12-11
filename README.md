@@ -36,6 +36,10 @@ Build on the OS you want to run on. A Windows `.exe` has to be built on Windows.
 4. Enter *Modify values* and press **Write** (F9). This writes every row that has a modify value.
    Right-click → *Write selected rows* writes only the selection.
    If any modify value is invalid, **nothing** is written.
+   Each row also has its own **Write** button (enabled when the row has a Modify value), and BOOL
+   rows have a **Toggle** button. Toggle reads the bit from the PLC and writes the opposite value
+   with a bit-level write, so it never relies on a stale display. Both are disabled while
+   disconnected, while another read/write is running, and on a row with a signal injection.
 5. **Save…/Open…** stores the table as JSON (including connection settings) or CSV
    (columns `name,address,format,write`). It's editable in Excel. Ctrl+C / Ctrl+V copy and
    paste cells as tab-separated text. The last session is restored on start.

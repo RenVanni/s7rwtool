@@ -37,7 +37,8 @@ from . import gateway as gw
 from .address import FORMAT_CHOICES, AddressError, encode
 from .gateway_dialog import GatewayDialog, load_gateway_config
 from .inject_dialog import InjectDialog, InjectionPlan
-from .model import COL_ADDR, COL_FMT, COL_NAME, COL_VALUE, COL_WRITE, WatchModel
+from .model import COL_ACTION, COL_ADDR, COL_FMT, COL_NAME, COL_VALUE, COL_WRITE, WatchModel
+from .row_actions import TOGGLE, WRITE, RowActionDelegate
 from .plc import S7_PORT, ConnectionLost, PlcClient, split_host_port
 from .injection import INJECTABLE_FORMATS, Progress, value_text
 from .worker import Injector, Poller, run_in_background
@@ -242,6 +243,9 @@ class MainWindow(QMainWindow):
         self.table = WatchTable()
         self.table.setModel(self.model)
         self.table.setItemDelegateForColumn(COL_FMT, FormatDelegate(self.table))
+        self.actions = RowActionDelegate(lambda: self.model.rows, self._row_action_enabled, self.table)
+        self.actions.clicked.connect(self._row_action)
+        self.table.setItemDelegateForColumn(COL_ACTION, self.actions)
         self.table.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.table.setEditTriggers(
             QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed
@@ -250,8 +254,10 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setDefaultSectionSize(24)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
-        hh.setStretchLastSection(True)
-        for col, w in ((COL_NAME, 220), (COL_ADDR, 140), (COL_FMT, 120), (COL_VALUE, 200)):
+        hh.setSectionResizeMode(COL_WRITE, QHeaderView.Stretch)
+        hh.setSectionResizeMode(COL_ACTION, QHeaderView.Fixed)
+        hh.setStretchLastSection(False)
+        for col, w in ((COL_NAME, 220), (COL_ADDR, 140), (COL_FMT, 120), (COL_VALUE, 200), (COL_ACTION, 136)):
             self.table.setColumnWidth(col, w)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
@@ -299,6 +305,7 @@ class MainWindow(QMainWindow):
         self.connect_btn.setText("Disconnect" if self.connected else "Connect")
         color = "#2a2" if self.connected else ("#d90" if self.busy else "#888")
         self.led.setStyleSheet(f"color: {color}; font-size: 16px;")
+        self.table.viewport().update()  # row Write/Toggle buttons follow this state
 
     # ================================================================== connection
 
@@ -575,6 +582,65 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Write failed: {e}")
 
         run_in_background(lambda: self.plc.write(items), done, fail)
+
+    # ------------------------------------------------------------------ per-row buttons
+
+    def _row_action_enabled(self, row, action: str) -> bool:
+        if row is None or row.tag is None or row.inject or not self.connected or self.busy:
+            return False
+        if action == WRITE:
+            return bool(row.write.strip())
+        return action == TOGGLE and row.tag.fmt == "BOOL"
+
+    def _row_action(self, row_id: int, action: str) -> None:
+        idx = next((i for i, r in enumerate(self.model.rows) if r.id == row_id), None)
+        if idx is None:
+            return
+        if action == WRITE:
+            self._write([idx])
+        elif action == TOGGLE:
+            self._toggle_bool(row_id)
+
+    def _toggle_bool(self, row_id: int) -> None:
+        """Read the bit fresh, then write the opposite with a bit-level write."""
+        row = self.model.row_by_id(row_id)
+        if not self.connected or self.busy or row is None or row.tag is None or row.inject:
+            return
+        if row.tag.fmt != "BOOL":
+            return
+        tag, label = row.tag, row.address + (f" ({row.name})" if row.name.strip() else "")
+        plc = self.plc
+
+        def job():
+            value, err = plc.read([(row_id, tag)])[row_id]
+            if err:
+                raise RuntimeError(f"read failed: {err}")
+            new = "FALSE" if value == "TRUE" else "TRUE"
+            errors = plc.write([(row_id, tag, encode(tag, new))])
+            if errors:
+                raise RuntimeError(f"write failed: {errors[row_id]}")
+            return value, plc.read([(row_id, tag)])
+
+        def done(result):
+            old, readback = result
+            self.busy = False
+            self.model.apply_results(readback)
+            self._update_state()
+            now, err = readback[row_id]
+            self.statusBar().showMessage(f"{label}: {old} → {now or err}", 6000)
+
+        def fail(e):
+            self.busy = False
+            self._update_state()
+            if isinstance(e, ConnectionLost):
+                self._connection_lost(str(e))
+            else:
+                self.statusBar().showMessage(f"Toggle {label}: {e}")
+                QMessageBox.warning(self, "Toggle failed", f"{label}: {e}")
+
+        self.busy = True
+        self._update_state()
+        run_in_background(job, done, fail)
 
     def _report_rows(self, title: str, intro: str, problems: dict) -> None:
         lines = []

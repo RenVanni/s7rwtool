@@ -10,8 +10,8 @@ from PySide6.QtGui import QColor, QFont
 
 from .address import AddressError, Tag, default_format, normalize_format, parse
 
-COL_NAME, COL_ADDR, COL_FMT, COL_VALUE, COL_WRITE = range(5)
-HEADERS = ["Name", "Address", "Display format", "Monitor value", "Modify value"]
+COL_NAME, COL_ADDR, COL_FMT, COL_VALUE, COL_WRITE, COL_ACTION = range(6)
+HEADERS = ["Name", "Address", "Display format", "Monitor value", "Modify value", ""]
 
 _ids = itertools.count(1)
 
@@ -77,7 +77,7 @@ class WatchModel(QAbstractTableModel):
     def flags(self, index):
         f = Qt.ItemIsEnabled | Qt.ItemIsSelectable
         c = index.column()
-        if c != COL_VALUE and not (c == COL_WRITE and self.rows[index.row()].inject):
+        if c in (COL_NAME, COL_ADDR, COL_FMT) or (c == COL_WRITE and not self.rows[index.row()].inject):
             f |= Qt.ItemIsEditable
         return f
 
@@ -123,6 +123,11 @@ class WatchModel(QAbstractTableModel):
                 return r.error
             if c == COL_WRITE and r.inject:
                 return "Signal injection running — right-click → Stop injection"
+            if c == COL_ACTION and r.tag is not None:
+                tip = "Write: send this row's Modify value"
+                if r.tag.fmt == "BOOL":
+                    tip += "\nToggle: read the bit from the PLC and write the opposite value"
+                return tip
 
         if role == Qt.TextAlignmentRole and c in (COL_VALUE, COL_WRITE):
             return int(Qt.AlignRight | Qt.AlignVCenter)

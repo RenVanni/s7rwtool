@@ -152,15 +152,12 @@ def test_inject_signal_while_reading(sim):
     assert seen <= expected | {"0"}
 
 
-def test_injector_thread_stop_writes_end_value(sim):
+def test_injector_thread_stop_writes_end_value(sim, qapp):
     import time
-
-    from PySide6.QtCore import QCoreApplication
 
     from s7rwtool.injection import prepare
     from s7rwtool.worker import Injector
 
-    QCoreApplication.instance() or QCoreApplication([])
     plc, db1, _, _, _ = sim
     tag = parse("DB1.DBW2", "INT")
     inj = Injector(plc, 7, tag, (0.0, 0.05, 0.1), prepare(tag, [10, 20, 30]), 0.15,
@@ -174,13 +171,10 @@ def test_injector_thread_stop_writes_end_value(sim):
     assert struct.unpack(">h", db1[2:4])[0] == -1
 
 
-def test_injector_thread_connection_lost(sim):
-    from PySide6.QtCore import QCoreApplication
-
+def test_injector_thread_connection_lost(sim, qapp):
     from s7rwtool.injection import prepare
     from s7rwtool.worker import Injector
 
-    QCoreApplication.instance() or QCoreApplication([])
     plc, _, _, _, srv = sim
     tag = parse("DB1.DBW2", "INT")
     inj = Injector(plc, 7, tag, (0.0, 0.05), prepare(tag, [1, 2]), 0.1, loop=True)

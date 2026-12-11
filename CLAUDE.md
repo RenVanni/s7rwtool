@@ -41,6 +41,9 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
     minimum write interval and skipping. Tested with a fake clock in `tests/test_injection.py`.
 - `s7rwtool/inject_dialog.py`: the Inject signal dialog. `worker.Injector` is the QThread
   around `play`.
+- `s7rwtool/row_actions.py`: `RowActionDelegate` paints per-row Write/Toggle buttons in
+  `COL_ACTION` and reports clicks by row id. `MainWindow._row_action_enabled` decides when a button
+  is enabled.
 - `tools/patch_nettoplcsim_port.py`: in-place byte patch of NetToPLCsim 1.2.5.0 to listen on a
   port other than 102, so no admin rights are needed. It changes the `ldc.i4.s 102` operand
   only, so the port is limited to 1..127. It refuses any file whose SHA-256 differs. Not part
@@ -59,6 +62,8 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
 - **BOOL writes must stay bit-level** (`WordLen.Bit`, start = byte*8+bit). Never use
   read-modify-write.
 - **Writes are all-or-nothing:** validate every row before sending anything.
+- Qt tests must use the session `qapp` fixture from `tests/conftest.py` (offscreen). A second
+  Qt application object, or a plain `QCoreApplication`, crashes the run when widgets are created.
 - The snap7 test server ignores the bit offset of bit writes. Don't write tests that expect
   neighbouring bits to be preserved.
 - **Signal injection:** one at a time. It never auto-starts and is never saved in the session.
