@@ -6,3 +6,6 @@ dist/
 *.egg-info/
 .pytest_cache/
 SESSION_NOTES.md
+
+# Real plant data, kept local only (anonymized fixture: tests/data/influx_sample.csv)
+tests/influxdb_example_data.csv

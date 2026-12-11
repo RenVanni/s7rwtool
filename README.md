@@ -27,6 +27,7 @@ Build on the OS you want to run on. A Windows `.exe` has to be built on Windows.
 ## Usage
 
 1. Enter IP, Rack and Slot, then press **Connect**. The status line shows the CPU state and PDU size.
+   For a non-standard port, add it to the IP: `127.0.0.1:112`.
 2. Type addresses in the table. A new empty row appears automatically.
    The *Display format* defaults from the address width (X→BOOL, B→BYTE, W→INT, D→REAL)
    and can be changed with the drop-down.
@@ -65,6 +66,52 @@ resolution is truncated, as in the Siemens converters.
 `STRING[n]` uses the byte address where the string starts and occupies n+2 bytes.
 
 BOOL writes use S7 bit access, so the other bits in the same byte are not touched.
+
+## Signal injection
+
+Plays a recorded signal into one address, for example to simulate a sensor during commissioning.
+
+1. In the InfluxDB Data Explorer, build a query that returns **one series** (one measurement,
+   one field, one tag set) over the time range you want, then press **CSV** to download it.
+   An aggregate window (e.g. 250 ms, `mean`) keeps the file small and the spacing regular.
+2. Connect, right-click the target row → **Inject signal…**, and choose the file. The dialog shows
+   the series, sample count, duration, sample spacing, value range and the jump at the loop point.
+3. Set the scale and offset (written value = recorded value × scale + offset), playback speed,
+   loop, and what to do when it ends: hold the last value, or write a fixed value.
+4. **Start injection**. The row's Modify cell shows the progress. Turn on **Read cyclic** to see
+   the read-back. Stop with **Stop injection** or right-click → *Stop injection*.
+
+How it behaves:
+
+- Samples are written on their **recorded timestamps** (they may be unevenly spaced). Between
+  samples the value is held. A loop lasts the recording plus one typical sample gap.
+- Writes are at least 50 ms apart. If the PLC link is slower than the signal, samples are
+  skipped to stay on schedule (the count is shown in the row) rather than falling behind.
+- Every sample is encoded **before** the first write, so a value out of range for the address
+  format (e.g. 40000 into an INT) stops the injection before it starts. Integers are rounded,
+  BOOL is TRUE from 0.5 up. Numeric formats, BOOL and TIME (milliseconds) are supported.
+- Only one injection runs at a time. While it runs, manual writes to that row are refused.
+- It stops on disconnect, connection loss, closing the app, after 5 failed writes in a row,
+  or when the row's address or format is changed or the row is deleted. The end value is written
+  when it finishes or is stopped, not after a connection loss or write errors.
+- Injections are never saved or restored with the session.
+
+Signal files contain real plant data. Don't commit them.
+
+## Testing against PLCSIM (S7-1200, PLCSIM V17) without admin rights
+
+Classic PLCSIM has no TCP/IP access. [NetToPLCsim](https://sourceforge.net/projects/nettoplcsim/files)
+bridges it to the network, but needs admin rights to take port 102 from the Siemens
+"S7DOS Help Service". `tools/patch_nettoplcsim_port.py` makes a copy of NetToPLCsim **1.2.5.0**
+that listens on another port (1..127; default 112), so it runs as a normal user:
+
+```bash
+python tools/patch_nettoplcsim_port.py <NetToPLCsim bin folder> <output folder> --port 112
+```
+
+It only patches the exact 1.2.5.0 release files (checked by hash) and leaves the originals alone.
+In NetToPLCsim, add a station with network IP `127.0.0.1` and the PLCSIM CPU's IP, then start it.
+In this app, connect to `127.0.0.1:112`, Rack 0, Slot 1.
 
 ## Remote access through an SSH gateway
 
@@ -108,6 +155,8 @@ QSettings stores only the host, port, user and key path. It never stores passphr
 .venv/bin/pytest
 ```
 
+`tests/test_injection.py` covers the InfluxDB CSV loader and the playback schedule (with a fake clock).
+`tests/data/influx_sample.csv` is a short anonymized Web UI export.
 `tests/test_integration.py` runs against python-snap7's built-in S7 server, so no hardware is needed.
 `tests/test_gateway.py` adds a paramiko test sshd in front of it to test the SSH gateway end to end.
 That simulator ignores the bit offset of bit-level writes. You can only verify that writing a BOOL

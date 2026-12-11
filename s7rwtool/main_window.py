@@ -36,9 +36,11 @@ from . import __version__
 from . import gateway as gw
 from .address import FORMAT_CHOICES, AddressError, encode
 from .gateway_dialog import GatewayDialog, load_gateway_config
+from .inject_dialog import InjectDialog, InjectionPlan
 from .model import COL_ADDR, COL_FMT, COL_NAME, COL_VALUE, COL_WRITE, WatchModel
-from .plc import ConnectionLost, PlcClient
-from .worker import Poller, run_in_background
+from .plc import S7_PORT, ConnectionLost, PlcClient, split_host_port
+from .injection import INJECTABLE_FORMATS, Progress, value_text
+from .worker import Injector, Poller, run_in_background
 
 ABOUT_TEXT = f"""<h3>S7 R/W Tool {__version__}</h3>
 <p>Minimal watch table for Siemens S7 PLCs over PUT/GET (snap7), using absolute addresses.</p>
@@ -58,6 +60,9 @@ Typical rack/slot: S7-1200/1500 → 0/1 (or 0/0), S7-300 → 0/2, S7-400 → see
 <p><b>SSH gateway</b><br>
 Tick <i>via gateway</i> to reach PLCs through an on-site Linux server over SSH (port 102).
 <i>Gateway…</i> generates the key and shows the line for the server's authorized_keys.</p>
+<p><b>Signal injection</b><br>
+Right-click a row → <i>Inject signal…</i> plays a CSV exported from the InfluxDB Data Explorer
+(one series) into that address, on the recorded timestamps, optionally scaled and looped.</p>
 <p style="color:#c33"><b>Warning:</b> writing to a running PLC changes the process.
 Make sure it is safe before pressing Write.</p>
 """
@@ -132,6 +137,8 @@ class MainWindow(QMainWindow):
 
         self.plc = PlcClient()
         self.poller: Poller | None = None
+        self.injector: Injector | None = None
+        self._inject_plan: InjectionPlan | None = None
         self.connected = False
         self.busy = False
         self.current_file: Path | None = None
@@ -142,6 +149,7 @@ class MainWindow(QMainWindow):
 
         self.model = WatchModel(self)
         self.model.tagsChanged.connect(self._push_items_to_poller)
+        self.model.tagsChanged.connect(self._check_injection_target)
 
         self._build_ui()
         self._restore_session()
@@ -158,6 +166,7 @@ class MainWindow(QMainWindow):
         conn = QHBoxLayout()
         self.ip_edit = QLineEdit("192.168.0.1")
         self.ip_edit.setPlaceholderText("PLC IP address")
+        self.ip_edit.setToolTip("PLC IP address. Add :port for a non-standard port, e.g. 127.0.0.1:112")
         self.ip_edit.setMaximumWidth(160)
         self.rack_spin = QSpinBox(); self.rack_spin.setRange(0, 7)
         self.slot_spin = QSpinBox(); self.slot_spin.setRange(0, 31); self.slot_spin.setValue(1)
@@ -213,6 +222,10 @@ class MainWindow(QMainWindow):
         act.addWidget(self.rate_spin)
         act.addSpacing(16)
         act.addWidget(self.write_btn)
+        self.stop_inject_btn = QPushButton("Stop injection")
+        self.stop_inject_btn.setToolTip("Stop the running signal injection")
+        self.stop_inject_btn.clicked.connect(lambda: self._stop_injection())
+        act.addWidget(self.stop_inject_btn)
         act.addStretch(1)
         for text, tip, slot in (
             ("Insert row", "Insert an empty row above the selection", self._insert_row),
@@ -260,6 +273,12 @@ class MainWindow(QMainWindow):
         a = m.addAction("Read once", self._read_once)
         a.setEnabled(self.connected and not self.busy)
         m.addSeparator()
+        if self.injector is None:
+            a = m.addAction("Inject signal…", self._start_injection)
+            a.setEnabled(self.connected and len(rows) == 1 and self.model.rows[rows[0]].tag is not None)
+        else:
+            m.addAction("Stop injection", lambda: self._stop_injection())
+        m.addSeparator()
         m.addAction("Insert row", self._insert_row)
         m.addAction("Delete rows", self._delete_rows).setEnabled(bool(rows))
         m.addAction("Clear modify values of selection", lambda: self.model.clear_write_values(rows))
@@ -273,6 +292,7 @@ class MainWindow(QMainWindow):
         self.read_btn.setEnabled(online)
         self.write_btn.setEnabled(online)
         self.cyclic_btn.setEnabled(self.connected)
+        self.stop_inject_btn.setEnabled(self.injector is not None)
         for w in (self.ip_edit, self.rack_spin, self.slot_spin, self.gw_check, self.gw_btn):
             w.setEnabled(not self.connected and not self.busy)
         self.connect_btn.setEnabled(not (self.busy and not self.connected))
@@ -292,21 +312,27 @@ class MainWindow(QMainWindow):
         if not ip:
             self.statusBar().showMessage("Enter the PLC IP address")
             return
-        self._connect(ip, rack, slot, self.gw_check.isChecked())
+        try:
+            ip, port = split_host_port(ip)
+        except ValueError as e:
+            self.statusBar().showMessage(str(e))
+            return
+        self._connect(ip, rack, slot, self.gw_check.isChecked(), port)
 
-    def _connect(self, ip: str, rack: int, slot: int, via_gateway: bool) -> None:
+    def _connect(self, ip: str, rack: int, slot: int, via_gateway: bool, port: int = S7_PORT) -> None:
+        target = ip if port == S7_PORT else (f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}")
         if via_gateway:
             try:
-                job = self._gateway_job(ip, rack, slot)
+                job = self._gateway_job(ip, rack, slot, port)
                 where = f" via {self.gateway.cfg.host}"
             except gw.GatewayError as e:
                 self.statusBar().showMessage(f"Gateway: {e}")
                 return
         else:
-            job, where = (lambda: (self.plc.connect(ip, rack, slot), None)), ""
+            job, where = (lambda: (self.plc.connect(ip, rack, slot, port=port), None)), ""
 
         self.busy = True
-        self.status_lbl.setText(f"Connecting to {ip}{where} …")
+        self.status_lbl.setText(f"Connecting to {target}{where} …")
         self._update_state()
 
         def done(result):
@@ -314,7 +340,7 @@ class MainWindow(QMainWindow):
             self.busy = False
             self.connected = True
             self.status_lbl.setText(
-                f"Connected to {ip}{where} (R{rack}/S{slot}) · CPU {info.cpu_state} · PDU {info.pdu}"
+                f"Connected to {target}{where} (R{rack}/S{slot}) · CPU {info.cpu_state} · PDU {info.pdu}"
             )
             self.statusBar().showMessage("Connected", 3000)
             self._update_state()
@@ -324,7 +350,7 @@ class MainWindow(QMainWindow):
             self.connected = False
             self.status_lbl.setText("Disconnected")
             self._update_state()
-            retry = lambda: self._connect(ip, rack, slot, via_gateway)  # noqa: E731
+            retry = lambda: self._connect(ip, rack, slot, via_gateway, port)  # noqa: E731
             if isinstance(e, gw.HostKeyUnknown):
                 if self._confirm_host_key(e):
                     retry()
@@ -348,7 +374,7 @@ class MainWindow(QMainWindow):
 
         run_in_background(job, done, fail)
 
-    def _gateway_job(self, ip: str, rack: int, slot: int):
+    def _gateway_job(self, ip: str, rack: int, slot: int, port: int = S7_PORT):
         """Prepare a background job that connects the PLC through the SSH gateway."""
         cfg = load_gateway_config()
         if self.gateway is None or self.gateway.cfg != cfg:
@@ -358,7 +384,7 @@ class MainWindow(QMainWindow):
 
         def job():
             gateway.connect(passphrase)  # no-op while the session is alive
-            fwd = gateway.open_forward(ip)
+            fwd = gateway.open_forward(ip, port)
             try:
                 return plc.connect("127.0.0.1", rack, slot, port=fwd.local_port), fwd
             except BaseException:
@@ -402,6 +428,7 @@ class MainWindow(QMainWindow):
             self.forward = None
 
     def _disconnect(self, message: str) -> None:
+        self._stop_injection()
         self._stop_poller()
         self.cyclic_btn.blockSignals(True)
         self.cyclic_btn.setChecked(False)
@@ -506,6 +533,9 @@ class MainWindow(QMainWindow):
 
         items, problems = [], {}
         for r in candidates:
+            if r.inject:
+                problems[r.id] = "Signal injection running on this row"
+                continue
             if r.tag is None:
                 problems[r.id] = r.parse_error or "No valid address"
                 continue
@@ -553,6 +583,97 @@ class MainWindow(QMainWindow):
                 label = f"{r.address or '(no address)'}" + (f" ({r.name})" if r.name.strip() else "")
                 lines.append(f"Row {i}: {label} — {problems[r.id]}")
         QMessageBox.warning(self, title, intro + "\n\n" + "\n".join(lines))
+
+    # ================================================================== signal injection
+
+    def _start_injection(self) -> None:
+        rows = self._selected_rows()
+        if not self.connected or self.injector is not None or len(rows) != 1:
+            return
+        row = self.model.rows[rows[0]]
+        if row.tag is None:
+            return
+        if row.tag.fmt not in INJECTABLE_FORMATS:
+            QMessageBox.warning(self, "Inject signal", f"A signal cannot be written to a {row.tag.fmt} address.")
+            return
+        target = row.address + (f" ({row.name})" if row.name.strip() else "")
+        plc_label = self.ip_edit.text().strip() + (" (via gateway)" if self.forward else "")
+        dlg = InjectDialog(target, row.tag, plc_label, self)
+        if not dlg.exec() or dlg.plan is None:
+            return
+        # The row may have changed while the dialog was open.
+        row = self.model.row_by_id(row.id)
+        if row is None or row.tag != dlg.tag or not self.connected:
+            self.statusBar().showMessage("Injection not started: the row or connection changed")
+            return
+
+        plan = dlg.plan
+        inj = Injector(
+            self.plc, row.id, row.tag, plan.signal.times, plan.payloads, plan.signal.period,
+            loop=plan.loop, speed=plan.speed, end_payload=plan.end_payload, parent=self,
+        )
+        inj.progress.connect(lambda p, inj=inj: self._on_injection_progress(inj, p))
+        inj.ended.connect(lambda reason, inj=inj: self._injection_done(inj, reason))
+        inj.failed.connect(lambda msg, inj=inj: self._injection_done(inj, msg))
+        inj.lost.connect(lambda msg, inj=inj: self._on_injection_lost(inj, msg))
+        self.injector, self._inject_plan = inj, plan
+        self.model.set_inject_text(row.id, f"▶ {plan.path.name} starting…")
+        inj.start()
+        hint = "" if self.poller else " — turn on Read cyclic to see the read-back"
+        self.statusBar().showMessage(f"Injecting {plan.path.name} into {row.address}{hint}")
+        self._update_state()
+
+    def _stop_injection(self, why: str = "") -> None:
+        """Stop synchronously (the end value, if any, is written first)."""
+        inj = self.injector
+        if inj is None:
+            return
+        inj.stop()
+        inj.wait(5000)
+        reason = inj.outcome or "Stopped (still writing; it ends after the current write)"
+        self._injection_done(inj, f"{reason} — {why}" if why else reason)
+
+    def _injection_done(self, inj: Injector, reason: str) -> None:
+        if inj is not self.injector:
+            return  # already handled (e.g. a queued signal after a synchronous stop)
+        self.injector, self._inject_plan = None, None
+        self.model.set_inject_text(inj.key, "")
+        if inj.isFinished():
+            inj.deleteLater()
+        else:  # pragma: no cover - a write hung past the wait timeout
+            inj.finished.connect(inj.deleteLater)
+        self.statusBar().showMessage(f"Signal injection ended: {reason}")
+        self._update_state()
+
+    def _on_injection_lost(self, inj: Injector, msg: str) -> None:
+        if inj is not self.injector:
+            return
+        self._injection_done(inj, f"connection lost ({msg})")
+        self._connection_lost(msg)
+
+    def _on_injection_progress(self, inj: Injector, p: Progress) -> None:
+        plan = self._inject_plan
+        if inj is not self.injector or plan is None:
+            return
+        sig = plan.signal
+        pos = p.elapsed - p.loop * sig.period
+        written = value_text(inj.tag, plan.values[p.index])
+        if inj.tag.fmt == "REAL":
+            written = f"{plan.values[p.index]:.7g}"
+        text = f"▶ {plan.path.name} · {pos:.1f} / {sig.duration:.1f} s · {written}"
+        if plan.loop:
+            text += f" · pass {p.loop + 1}"
+        if p.skipped:
+            text += f" · {p.skipped} skipped"
+        self.model.set_inject_text(inj.key, text)
+
+    def _check_injection_target(self) -> None:
+        inj = self.injector
+        if inj is None:
+            return
+        row = self.model.row_by_id(inj.key)
+        if row is None or row.tag != inj.tag:
+            self._stop_injection("the target row was changed or removed")
 
     # ================================================================== rows
 
@@ -654,6 +775,7 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
 
     def closeEvent(self, event) -> None:
+        self._stop_injection()
         self._stop_poller()
         self.plc.disconnect()
         self._close_forward()

@@ -9,6 +9,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from .plc import ConnectionLost, PlcClient
+from .injection import play
 
 
 class Poller(QThread):
@@ -53,6 +54,41 @@ class Poller(QThread):
             if not self._stop.is_set():
                 self.results.emit(res, elapsed * 1000.0)
             self._stop.wait(max(self._interval - elapsed, 0.0))
+
+
+class Injector(QThread):
+    """Plays one recorded signal into one tag (see ``injection.play``)."""
+
+    progress = Signal(object)  # injection.Progress
+    ended = Signal(str)        # why playback ended (finished, stopped, write errors)
+    lost = Signal(str)         # connection dropped
+    failed = Signal(str)       # unexpected error
+
+    def __init__(self, plc: PlcClient, key, tag, times, payloads, period: float, *,
+                 loop: bool = True, speed: float = 1.0, end_payload: bytes | None = None,
+                 parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.key, self.tag = key, tag
+        self._args = (plc, key, tag, times, payloads, period)
+        self._opts = dict(loop=loop, speed=speed, end_payload=end_payload)
+        self._stop = threading.Event()
+        self.outcome: str | None = None  # set when run() ends, readable after wait()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        try:
+            reason = play(*self._args, self._stop, on_progress=self.progress.emit, **self._opts)
+        except ConnectionLost as e:
+            self.outcome = f"Connection lost: {e}"
+            self.lost.emit(str(e))
+        except Exception as e:  # pragma: no cover - defensive
+            self.outcome = f"Failed: {type(e).__name__}: {e}"
+            self.failed.emit(self.outcome)
+        else:
+            self.outcome = reason
+            self.ended.emit(reason)
 
 
 class _Bridge(QObject):

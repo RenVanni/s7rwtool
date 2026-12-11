@@ -19,6 +19,7 @@ _ids = itertools.count(1)
 _BG_INVALID = QColor(220, 50, 50, 70)
 _BG_CHANGED = QColor(240, 190, 0, 90)
 _BG_WRITE = QColor(60, 140, 255, 45)
+_BG_INJECT = QColor(40, 170, 90, 60)
 _FG_ERROR = QColor(210, 40, 40)
 
 
@@ -34,6 +35,7 @@ class Row:
     id: int = field(default_factory=lambda: next(_ids))
     tag: Tag | None = None
     parse_error: str = ""
+    inject: str = ""         # signal injection status; non-empty while one runs
 
     def is_blank(self) -> bool:
         return not (self.name.strip() or self.address.strip() or self.write.strip())
@@ -74,7 +76,8 @@ class WatchModel(QAbstractTableModel):
 
     def flags(self, index):
         f = Qt.ItemIsEnabled | Qt.ItemIsSelectable
-        if index.column() != COL_VALUE:
+        c = index.column()
+        if c != COL_VALUE and not (c == COL_WRITE and self.rows[index.row()].inject):
             f |= Qt.ItemIsEditable
         return f
 
@@ -93,13 +96,15 @@ class WatchModel(QAbstractTableModel):
             if c == COL_VALUE:
                 return r.error if r.error else r.value
             if c == COL_WRITE:
-                return r.write
+                return r.inject if (r.inject and role == Qt.DisplayRole) else r.write
 
         if role == Qt.BackgroundRole:
             if c in (COL_ADDR, COL_FMT) and r.parse_error:
                 return _BG_INVALID
             if c == COL_VALUE and r.changed and not r.error:
                 return _BG_CHANGED
+            if c == COL_WRITE and r.inject:
+                return _BG_INJECT
             if c == COL_WRITE and r.write.strip():
                 return _BG_WRITE
 
@@ -116,6 +121,8 @@ class WatchModel(QAbstractTableModel):
                 return r.parse_error
             if c == COL_VALUE and r.error:
                 return r.error
+            if c == COL_WRITE and r.inject:
+                return "Signal injection running — right-click → Stop injection"
 
         if role == Qt.TextAlignmentRole and c in (COL_VALUE, COL_WRITE):
             return int(Qt.AlignRight | Qt.AlignVCenter)
@@ -151,6 +158,8 @@ class WatchModel(QAbstractTableModel):
                 r.fmt = text.strip().upper()
             tag_affecting = True
         elif c == COL_WRITE:
+            if r.inject:
+                return False
             r.write = text.strip()
         else:
             return False
@@ -194,6 +203,17 @@ class WatchModel(QAbstractTableModel):
         for i in targets:
             self.rows[i].write = ""
         self._emit_all()
+
+    def set_inject_text(self, row_id: int, text: str) -> None:
+        for i, r in enumerate(self.rows):
+            if r.id == row_id:
+                r.inject = text
+                ix = self.index(i, COL_WRITE)
+                self.dataChanged.emit(ix, ix)
+                return
+
+    def row_by_id(self, row_id: int) -> Row | None:
+        return next((r for r in self.rows if r.id == row_id), None)
 
     def readable_items(self) -> list[tuple[int, Tag]]:
         return [(r.id, r.tag) for r in self.rows if r.tag is not None]

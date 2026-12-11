@@ -28,10 +28,23 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
   - `read()` merges tags into blocks with `plan_blocks`. If a block fails, it retries each tag alone.
   - `write()` returns a `{key: error}` dict.
   - Raises `ConnectionLost` when the link drops.
+  - `split_host_port` parses the IP field (`ip`, `ip:port`, `[v6]:port`; default port 102).
 - `s7rwtool/worker.py`: the `Poller` QThread for cyclic reads, and `run_in_background` for
   one-shot jobs whose callbacks run on the GUI thread.
 - `s7rwtool/model.py`: `WatchModel` table model. It always keeps an empty last row. Rows are
   keyed by `Row.id`, not by index, because rows can change while polling runs.
+- `s7rwtool/injection.py` (no Qt): signal injection core.
+  - `load_influx_csv` reads the InfluxDB Web UI CSV export (annotated or plain). It finds
+    `_time`/`_value` by name, and rejects files with more than one series (`result`+`table`).
+  - `prepare` encodes every sample up front with `address.encode`.
+  - `play` is the write loop, with a fixed schedule on the recorded timestamps, a 50 ms
+    minimum write interval and skipping. Tested with a fake clock in `tests/test_injection.py`.
+- `s7rwtool/inject_dialog.py`: the Inject signal dialog. `worker.Injector` is the QThread
+  around `play`.
+- `tools/patch_nettoplcsim_port.py`: in-place byte patch of NetToPLCsim 1.2.5.0 to listen on a
+  port other than 102, so no admin rights are needed. It changes the `ldc.i4.s 102` operand
+  only, so the port is limited to 1..127. It refuses any file whose SHA-256 differs. Not part
+  of the app.
 - `s7rwtool/main_window.py`: the UI, connect/read/write flows (direct or via the SSH gateway), JSON/CSV save/load, and
   session restore through QSettings.
 
@@ -48,6 +61,11 @@ Background and decisions: `SESSION_NOTES.md`. User-facing documentation: `README
 - **Writes are all-or-nothing:** validate every row before sending anything.
 - The snap7 test server ignores the bit offset of bit writes. Don't write tests that expect
   neighbouring bits to be preserved.
+- **Signal injection:** one at a time. It never auto-starts and is never saved in the session.
+  It stops on disconnect, on connection loss, on close, and when its row's tag changes. Manual
+  writes to that row are refused.
+- `tests/influxdb_example_data.csv` is real plant data. It stays local and git-ignored. Tests use
+  the anonymized `tests/data/influx_sample.csv`.
 - Never commit saved watch tables (`*.json`/`*.csv` from the app). They hold real plant addresses and IPs.
 
 ## SSH gateway

@@ -14,6 +14,33 @@ from .address import Tag, decode
 #: Gap (bytes) up to which two neighbouring tags are fetched in one request.
 MERGE_GAP = 32
 
+S7_PORT = 102
+
+
+def split_host_port(text: str) -> tuple[str, int]:
+    """'192.168.0.1' -> (ip, 102); '127.0.0.1:112' -> (ip, 112); '[::1]:112' for IPv6."""
+    t = text.strip()
+    host, port_text = t, None
+    if t.startswith("["):
+        end = t.find("]")
+        if end < 0:
+            raise ValueError("Missing ']' in the address")
+        host, rest = t[1:end], t[end + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError(f"Unexpected text after ']': {rest}")
+            port_text = rest[1:]
+    elif t.count(":") == 1:
+        host, port_text = t.split(":")
+    host = host.strip()
+    if not host:
+        raise ValueError("Enter the PLC IP address")
+    if port_text is None:
+        return host, S7_PORT
+    if not port_text.strip().isdigit() or not 1 <= int(port_text) <= 65535:
+        raise ValueError(f"Port must be 1..65535, not '{port_text}'")
+    return host, int(port_text)
+
 
 class ConnectionLost(Exception):
     """The PLC link dropped; the caller should go to the disconnected state."""
@@ -70,7 +97,7 @@ class PlcClient:
 
     # ------------------------------------------------------------------ connection
 
-    def connect(self, ip: str, rack: int, slot: int, port: int = 102) -> ConnectInfo:
+    def connect(self, ip: str, rack: int, slot: int, port: int = S7_PORT) -> ConnectInfo:
         with self._lock:
             try:
                 self._client.disconnect()
